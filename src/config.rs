@@ -49,8 +49,8 @@ pub enum PlannerMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PlannerTools {
-    #[default]
     Limited,
+    #[default]
     Full,
 }
 
@@ -255,6 +255,8 @@ pub struct ConfigFile {
     pub system_audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlay: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_approval: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typewriter: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -686,6 +688,7 @@ mod tests {
             mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
             system_audio: Some(true),
             overlay: Some(false),
+            ask_approval: Some(true),
             typewriter: Some(true),
             task_memory: Some(true),
             windows_input_grace_ms: Some(2500),

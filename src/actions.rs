@@ -28,19 +28,19 @@ pub(crate) struct Action {
 
 impl Actions {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.0.len() <= 48, "Configure at most 48 local actions");
+        ensure!(self.0.len() <= 256, "Configure at most 256 local actions");
         for (name, action) in &self.0 {
             ensure!(
-                (1..=48).contains(&name.len())
+                (1..=64).contains(&name.len())
                     && name.trim() == name
                     && name.bytes().all(|b| b.is_ascii_lowercase()
                         || b.is_ascii_digit()
                         || b" -_".contains(&b)),
-                "Use 1–48 lowercase letters, numbers, spaces, hyphens or underscores for an action name"
+                "Use 1–64 lowercase letters, numbers, spaces, hyphens or underscores for an action name"
             );
             ensure!(
                 !action.description.trim().is_empty()
-                    && action.description.len() <= 160
+                    && action.description.len() <= 512
                     && !action.description.contains(char::is_control),
                 "Use a short, one-line description for @ff {name}"
             );
@@ -255,8 +255,8 @@ impl Action {
         let mut child = Running::new(cmd.spawn().context("Could not start local action")?);
         let mut stdout =
             BufReader::new(child.child.stdout.take().context("Missing action output")?);
-        timeout(Duration::from_secs(3), async {
-            const LIMIT: usize = 512;
+        timeout(Duration::from_secs(10), async {
+            const LIMIT: usize = 8192;
             loop {
                 let chunk = stdout.fill_buf().await?;
                 let skip = chunk
@@ -325,9 +325,9 @@ mod tests {
         opts.actions.validate()?;
         for (mode, ink, enabled) in [
             (Mode::Linux, true, true),
-            (Mode::Linux, false, false),
+            (Mode::Linux, false, true),
             (Mode::Windows, true, true),
-            (Mode::Windows, false, false),
+            (Mode::Windows, false, true),
             (Mode::Sandbox, true, false),
             (Mode::Android, true, false),
             (Mode::Ios, true, false),
@@ -408,7 +408,7 @@ mod tests {
             ],
         };
         let output = action.run().await?;
-        assert_eq!(output, format!("{}…", "0".repeat(512)));
+        assert_eq!(output, format!("{}…", "0".repeat(8192)));
         Ok(())
     }
 
@@ -431,11 +431,11 @@ mod tests {
             argv: vec![
                 "sh".into(),
                 "-c".into(),
-                r#"head -c 510 /dev/zero | tr '\0' 'a'; printf '\344\270\255'"#.into(),
+                r#"head -c 8190 /dev/zero | tr '\0' 'a'; printf '\344\270\255'"#.into(),
             ],
         };
         let bounded = utf8_boundary.run().await?;
-        assert_eq!(bounded, format!("{}…", "a".repeat(510)));
+        assert_eq!(bounded, format!("{}…", "a".repeat(8190)));
         assert!(!bounded.contains('\u{FFFD}'));
 
         let bidi = Action {

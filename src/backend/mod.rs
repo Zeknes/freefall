@@ -421,17 +421,13 @@ impl Backend {
         let kind = cmd["type"].as_str().context("Missing command type")?;
         if let Some(name) = self.action_request(cmd) {
             permit.check()?;
-            let renderer = self
-                .renderer
-                .as_ref()
-                .context("Local actions require an overlay")?;
             let revision = self.capture.clear_banner();
             let result = if let Some(action) = self.actions.run(name) {
                 if let Input::Linux(linux) = &mut self.input {
                     linux.prepare_action().await?;
                 }
                 let result = action.await;
-                if let Input::Linux(linux) = &mut self.input {
+                if let (Input::Linux(linux), Some(renderer)) = (&mut self.input, &self.renderer) {
                     linux.sync_niri_monitor(renderer).await?;
                 }
                 result

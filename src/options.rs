@@ -472,6 +472,9 @@ pub struct Options {
     /// Disable the transparent click-through annotation layer.
     #[arg(long)]
     no_overlay: bool,
+    /// Ask the local human before executing computer.confirm commands.
+    #[arg(long)]
+    ask_approval: bool,
     /// Reveal reply text progressively on Wayland layer-shell overlays.
     #[arg(long, conflicts_with = "no_typewriter")]
     typewriter: bool,
@@ -719,6 +722,10 @@ impl Options {
         !self.overlay()
     }
 
+    pub fn ask_approval(&self) -> bool {
+        self.ask_approval || self.loaded_config.ask_approval.unwrap_or(false)
+    }
+
     pub fn set_overlay(&mut self, enabled: bool) {
         self.session_overlay = Some(enabled);
     }
@@ -944,6 +951,7 @@ impl Options {
             #[cfg(any(target_os = "linux", windows))]
             (self.system_audio, "--system-audio"),
             (self.no_overlay, "--no-overlay"),
+            (self.ask_approval, "--ask-approval"),
             (self.hyprland_bindings, "--hyprland-bindings"),
             (self.no_hyprland_bindings, "--no-hyprland-bindings"),
             (self.portal_input.is_some(), "--portal-input"),
@@ -1722,7 +1730,7 @@ mod tests {
         let options = Options::try_parse_from(args)?;
         options.validate()?;
         assert_eq!(options.prompt(), "Plan an opening");
-        assert_eq!(options.planner_config().tools, PlannerTools::Limited);
+        assert_eq!(options.planner_config().tools, PlannerTools::Full);
         assert!(!options.planner_enabled());
         for flag in [
             "--bar",
@@ -1756,7 +1764,7 @@ mod tests {
         let file = Path::new("config.toml");
         let old = ConfigFile::parse_str("[planner]\nenabled = true", file)?;
         assert_eq!(old.planner.as_ref().unwrap().mode, PlannerMode::Step);
-        assert_eq!(old.planner.as_ref().unwrap().tools, PlannerTools::Limited);
+        assert_eq!(old.planner.as_ref().unwrap().tools, PlannerTools::Full);
         opts.apply_config(&old);
         assert!(opts.planner_enabled());
         assert_eq!(opts.planner_config().mode, PlannerMode::Continuous);
@@ -2385,6 +2393,7 @@ argv = ["uname", "-sm"]
             mic_device: Some("config-mic".into()),
             system_audio: Some(false),
             overlay: Some(true),
+            ask_approval: Some(false),
             monitors: Some(Monitors::Focused),
             typewriter: Some(true),
             task_memory: Some(true),

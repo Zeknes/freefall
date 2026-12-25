@@ -7,7 +7,7 @@ use crate::{
     process::run,
 };
 
-const MAX_BYTES: usize = 16 * 1024;
+const MAX_BYTES: usize = 128 * 1024;
 
 pub(crate) async fn discover(opts: &Options) -> Result<String> {
     if !opts.share_hyprland_bindings()

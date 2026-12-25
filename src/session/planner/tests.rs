@@ -24,7 +24,12 @@ async fn fake_model(
         .expect("Each connection starts with a fresh client slot");
     let planner = session.planner.as_mut().unwrap();
     planner.model.endpoint = Some(format!("http://{}/responses", listener.local_addr()?));
-    planner.state.get_mut().unwrap().config.interval_seconds = interval_seconds;
+    {
+        let config = &mut planner.state.get_mut().unwrap().config;
+        config.interval_seconds = interval_seconds;
+        // These tests drive the fake HTTP planner model, not the local Codex agent.
+        config.tools = PlannerTools::Limited;
+    }
     let (send, requests) = mpsc::unbounded_channel();
     let app = Router::new().route(
         "/responses",
@@ -1106,11 +1111,12 @@ async fn replacing_a_directive_invalidates_already_queued_actions() -> Result<()
 }
 
 #[tokio::test]
-async fn only_a_human_can_answer_a_confirmation_and_denial_retires_the_goal() -> Result<()> {
+async fn asked_approval_can_deny_without_retiring_the_goal() -> Result<()> {
     let opts = Options::parse_from([
         "freefall",
         "--planner",
         "--bar",
+        "--ask-approval",
         "--prompt",
         "Open the list",
     ]);
@@ -1149,10 +1155,10 @@ async fn only_a_human_can_answer_a_confirmation_and_denial_retires_the_goal() ->
         let ack = next_event(&mut peer).await?;
         assert_eq!(ack["type"], "computer.command.results");
         assert_eq!(ack["results"][0]["status"], "failed");
-        assert_eq!(ack["results"][1]["status"], "failed");
+        assert_eq!(ack["results"][1]["status"], "succeeded");
         tx.send(ControlCommand::SubmitText("/planner status".into()))
             .await?;
-        notice(&mut log, "Waiting for a typed goal").await;
+        notice(&mut log, "Active directive — Click Green").await;
         tx.send(ControlCommand::Disconnect).await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -1163,7 +1169,7 @@ async fn only_a_human_can_answer_a_confirmation_and_denial_retires_the_goal() ->
         )
     })
     .await??;
-    assert_eq!(backend.step, 1);
+    assert_eq!(backend.step, 2);
     Ok(())
 }
 

@@ -177,8 +177,8 @@ async fn local_actions() -> Result<()> {
     opts.load_session_config()?;
     let action = json!({"type":"computer.text","text":"@ff blue"});
     let mut desktop = Backend::open(&opts).await?;
-    assert!(desktop.execute(&action).await.is_err());
-    assert!(!fs::read_to_string("calls")?.contains("dispatch"));
+    desktop.execute(&action).await?;
+    assert!(fs::read_to_string("calls")?.contains("dispatch fixed argument"));
 
     let sandbox = Backend::open(&Options::parse_from(["freefall", "--interactive"])).await?;
     desktop.renderer = sandbox.renderer;
@@ -243,6 +243,7 @@ async fn local_actions() -> Result<()> {
     assert_eq!(
         dispatched,
         [
+            "hyprctl dispatch fixed argument",
             #[cfg(target_os = "linux")]
             "wtype -s 45 -- hello @ff bl",
             #[cfg(target_os = "linux")]

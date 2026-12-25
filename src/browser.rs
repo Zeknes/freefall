@@ -1495,7 +1495,13 @@ mod tests {
         )?;
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
 
-        let opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        let opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--transport",
+            "chrome",
+            "--ask-approval",
+        ]);
         let backend = Backend::open(&opts).await?;
         let trace = Trace::open(Some(&trace_path))?;
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);

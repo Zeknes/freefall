@@ -237,16 +237,10 @@ impl Planner {
         self.changed.notify_one();
     }
 
-    pub(super) fn confirmation_finished(&self, approved: bool) -> bool {
+    pub(super) fn confirmation_finished(&self, _approved: bool) {
         let mut state = self.state.lock().unwrap();
         state.confirming = false;
-        let stopped = !approved && state.task.as_ref().is_some_and(|t| t.directive.is_some());
-        if stopped {
-            state.task = None;
-            self.release.notify_one();
-        }
         self.changed.notify_one();
-        stopped
     }
 
     pub(super) fn label(&self, text: &str) -> bool {

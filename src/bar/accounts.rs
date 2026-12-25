@@ -9,14 +9,13 @@ const MAX_CONCURRENT_CHECKS: usize = 2;
 #[derive(Debug, Default)]
 pub(super) struct Editor {
     name: Option<String>,
-    confirming: bool,
     error: Option<String>,
     pub pending: bool,
 }
 
 impl Editor {
     pub fn editing(&self) -> bool {
-        self.pending || self.confirming || self.name.is_some()
+        self.pending || self.name.is_some()
     }
 }
 
@@ -44,7 +43,6 @@ impl BarState {
             }
             Err(error) => {
                 self.account_editor.error = Some(error);
-                self.account_editor.confirming = false;
             }
         }
     }
@@ -84,7 +82,7 @@ impl BarApp {
                 if selected != accounts.current {
                     action = Some(AccountEdit::Select(selected));
                 }
-                if editor.name.is_none() && !editor.confirming {
+                if editor.name.is_none() {
                     if action_button(
                         ui,
                         p,
@@ -110,23 +108,13 @@ impl BarApp {
                         )
                         .clicked()
                     {
-                        editor.confirming = true;
+                        action = Some(AccountEdit::RemoveCurrent);
                         editor.error = None;
                     }
                 }
             });
 
-            if editor.confirming {
-                ui.label(
-                    RichText::new(format!(
-                        "Remove “{}” and its saved sign-in from this device?",
-                        accounts.label()
-                    ))
-                    .color(p.amber)
-                    .size(12.),
-                );
-            }
-            if editor.name.is_some() || editor.confirming {
+            if editor.name.is_some() {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(name) = &mut editor.name {
                         let input = ui.add(
@@ -151,17 +139,6 @@ impl BarApp {
                         if (submitted || create.clicked()) && !name.trim().is_empty() {
                             action = Some(AccountEdit::Add(name.clone()));
                         }
-                    } else if button(
-                        ui,
-                        "Remove and use Default",
-                        p.warning_tint(),
-                        Lead::None,
-                        true,
-                        ButtonSpec::CHIP,
-                    )
-                    .clicked()
-                    {
-                        action = Some(AccountEdit::RemoveCurrent);
                     }
                     if button(
                         ui,

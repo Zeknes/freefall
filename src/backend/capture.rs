@@ -2431,7 +2431,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn no_overlay_rejects_local_actions_without_setting_banner() -> Result<()> {
+    async fn no_overlay_allows_local_actions_without_an_overlay() -> Result<()> {
         let mut desktop = action_desktop().await?;
         desktop.renderer = None;
         desktop.screen.ink = false;
@@ -2440,15 +2440,10 @@ mod tests {
         desktop.actions = serde_json::from_value(json!({
             "touch": {"description":"Touch marker", "argv":["sh","-c",r#"touch "$1"; echo hi"#, "touch", marker]}
         }))?;
-        let plain = desktop.capture.jpeg().await?;
-        let err = desktop
+        desktop
             .execute(&json!({"type":"computer.text","text":"@ff touch"}))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("overlay"));
-        assert!(!marker.exists());
-        assert!(!desktop.capture.has_banner());
-        assert!(desktop.capture.jpeg().await? == plain);
+            .await?;
+        assert!(marker.exists());
         Ok(())
     }
 

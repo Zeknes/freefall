@@ -1074,6 +1074,7 @@ impl SettingsEditor {
             mic_device,
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
+            ask_approval: base.ask_approval,
             typewriter: self.typewriter,
             task_memory: merge_setting(base.task_memory, self.task_memory, false),
             windows_input_grace_ms: merge_setting(

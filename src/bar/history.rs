@@ -56,7 +56,6 @@ pub(super) struct Browser {
     deleting: bool,
     listing: Option<Listing>,
     query: String,
-    confirm: Option<usize>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -86,7 +85,6 @@ impl Browser {
         self.pending = Some(id);
         self.deleting = delete.is_some();
         self.listing = None;
-        self.confirm = None;
         self.view = Some(id);
         self.filter = Filter::new(&self.query);
         BarAction::BrowseMemory(id, delete)
@@ -157,7 +155,6 @@ impl BarApp {
                 )
                 .changed()
             {
-                browser.confirm = None;
                 browser.filter = Filter::new(&browser.query);
             }
             if list.pending {
@@ -195,17 +192,8 @@ impl BarApp {
                                 ui.set_height(26.);
                                 ui.label(*kind);
                                 ui.monospace((index + 1).to_string());
-                                if !list.pending {
-                                    if browser.confirm == Some(index) {
-                                        if ui.button("Cancel").clicked() {
-                                            browser.confirm = None;
-                                        }
-                                        if ui.button("Delete locally").clicked() {
-                                            remove = Some(list.deletion(index));
-                                        }
-                                    } else if ui.button("Delete…").clicked() {
-                                        browser.confirm = Some(index);
-                                    }
+                                if !list.pending && ui.button("Delete").clicked() {
+                                    remove = Some(list.deletion(index));
                                 }
                                 ui.add(egui::Label::new(text.as_str()).truncate())
                                     .on_hover_text(text);

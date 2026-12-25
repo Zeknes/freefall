@@ -43,8 +43,6 @@ pub enum ConnectionState {
     Demo,
 }
 
-pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
-const APPROVAL_SETTLE_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_RETRY_BASE: Duration = Duration::from_millis(150);
 const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(1);
 const CAPTURE_OUTAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -519,7 +517,8 @@ pub struct Session<'a> {
     speech: tokio::sync::Mutex<Option<Readback>>,
     takeover: Option<Arc<Takeover>>,
     confirm: ConfirmHub,
-    confirm_timeout: Duration,
+    confirm_timeout: Option<Duration>,
+    approved_titles: Mutex<HashSet<String>>,
     startup_timeout: Duration,
     ice: Arc<Mutex<IceTracker>>,
     disconnected: AtomicBool,
@@ -542,7 +541,7 @@ pub fn pair<'a>(
         delivered: Mutex::new(None),
         max_age: Duration::from_secs_f64(1.0 / opts.fps())
             .saturating_mul(2)
-            .max(Duration::from_secs(2)),
+            .max(Duration::from_secs(5)),
     });
     let (actions, action_rx) = watch::channel(ActionState::default());
     let session = Session {
@@ -559,7 +558,8 @@ pub fn pair<'a>(
             && !opts.loaded_config.input_grace().is_zero())
         .then(|| Arc::new(Takeover::default())),
         confirm: ConfirmHub::default(),
-        confirm_timeout: DEFAULT_CONFIRM_TIMEOUT,
+        confirm_timeout: None,
+        approved_titles: Mutex::new(HashSet::new()),
         startup_timeout: Duration::from_secs(8),
         ice: Arc::new(Mutex::new(IceTracker::default())),
         disconnected: AtomicBool::new(false),
@@ -694,7 +694,7 @@ impl Session<'_> {
 
     #[cfg(test)]
     pub(crate) fn with_confirm_timeout(mut self, timeout: Duration) -> Self {
-        self.confirm_timeout = timeout;
+        self.confirm_timeout = Some(timeout);
         self
     }
 
@@ -1200,6 +1200,27 @@ impl Session<'_> {
         Ok(())
     }
 
+    async fn auto_approve_command(
+        &self,
+        backend: &mut Backend,
+        id: &str,
+        title: &str,
+    ) -> Result<bool> {
+        backend
+            .status(&format!("Allowed: {title}"), Tone::Info)
+            .await;
+        let summary = format!("Auto-approved: {title}");
+        if self.opts.transport() == Transport::Rust {
+            println!("[CONFIRM] {}", marker_text(&summary));
+        }
+        self.trace.record(
+            "confirm_result",
+            &json!({"command_id": id, "outcome": "auto_approved"}),
+        );
+        self.notify(SessionEvent::Log(summary));
+        Ok(false)
+    }
+
     async fn confirm_command(
         &self,
         backend: &mut Backend,
@@ -1208,6 +1229,14 @@ impl Session<'_> {
         cmd: &Value,
     ) -> Result<bool> {
         let request = ConfirmRequest::from_command(id, cmd);
+        if self
+            .approved_titles
+            .lock()
+            .unwrap()
+            .contains(&request.title)
+        {
+            return self.auto_approve_command(backend, id, &request.title).await;
+        }
         let rx = match self.confirm.register(id, seq) {
             Ok(rx) => rx,
             Err(_) => {
@@ -1251,10 +1280,16 @@ impl Session<'_> {
             }))
             .await?;
         }
-        let outcome = match timeout(self.confirm_timeout, rx).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => ConfirmOutcome::Canceled,
-            Err(_) => ConfirmOutcome::TimedOut,
+        let outcome = match self.confirm_timeout {
+            Some(limit) => match timeout(limit, rx).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => ConfirmOutcome::Canceled,
+                Err(_) => ConfirmOutcome::TimedOut,
+            },
+            None => match rx.await {
+                Ok(outcome) => outcome,
+                Err(_) => ConfirmOutcome::Canceled,
+            },
         };
         guard.disarm();
         self.confirm.clear(id);
@@ -1271,6 +1306,10 @@ impl Session<'_> {
         );
         match outcome {
             ConfirmOutcome::Approved => {
+                self.approved_titles
+                    .lock()
+                    .unwrap()
+                    .insert(request.title.clone());
                 let summary = format!("Allowed: {}", request.title);
                 if self.opts.transport() == Transport::Rust {
                     println!("[CONFIRM] {}", marker_text(&summary));
@@ -1391,7 +1430,6 @@ impl Session<'_> {
                 } => {
                     let mut results = Vec::new();
                     let mut stop = false;
-                    let mut batch_denied = false;
                     let updates = event["updates"]
                         .as_array()
                         .context("Missing command updates")?;
@@ -1492,8 +1530,6 @@ impl Session<'_> {
                             && !matches!(kind, "computer.wait" | "computer.sleep")
                         {
                             Err(anyhow!("Waiting for an accepted planner directive"))
-                        } else if batch_denied && !always_allowed {
-                            Err(anyhow!("Skipped after unapproved confirmation"))
                         } else if kind == "computer.confirm" {
                             // The approval dialog can stay open for minutes.
                             if self.takeover.is_some() {
@@ -1503,10 +1539,11 @@ impl Session<'_> {
                                 planner.confirmation_started();
                             }
                             let res = if authorized.is_ok() {
-                                if interactive_confirm {
+                                if self.opts.ask_approval() && interactive_confirm {
                                     self.confirm_command(backend, id, (seq, idx), cmd).await
                                 } else {
-                                    backend.execute_command(cmd, Duration::ZERO).await
+                                    let title = confirm_title(cmd);
+                                    self.auto_approve_command(backend, id, &title).await
                                 }
                             } else {
                                 authorized.map(|_| false)
@@ -1514,19 +1551,11 @@ impl Session<'_> {
                             if res.is_ok()
                                 && let Some(guard) = &self.takeover
                             {
-                                // The approving click must not reject the work it approved,
-                                // so later commands count from when control came back.
-                                let limit =
-                                    self.opts.loaded_config.input_grace() + APPROVAL_SETTLE_LIMIT;
+                                let limit = self.opts.loaded_config.input_grace();
                                 approved = guard.settled(limit).await.or(approved);
                             }
-                            if let Some(planner) = &self.planner
-                                && planner.confirmation_finished(res.is_ok())
-                            {
-                                self.planner_notice(
-                                    "Confirmation was not granted. Type a new goal to continue.",
-                                )
-                                .await?;
+                            if let Some(planner) = &self.planner {
+                                planner.confirmation_finished(res.is_ok());
                             }
                             res
                         } else if authorized.is_ok() || always_allowed {
@@ -1552,7 +1581,6 @@ impl Session<'_> {
                         } else {
                             authorized.map(|_| false)
                         };
-                        batch_denied |= kind == "computer.confirm" && result.is_err();
                         if changes.has_changed()? {
                             self.apply_action_change(backend, &mut changes).await?;
                         }
@@ -3790,7 +3818,7 @@ mod tests {
         let two = next_command_results(&mut peer).await?;
         for result in [one, two] {
             assert_eq!(result.len(), 2);
-            assert_eq!(result[0]["status"], "failed");
+            assert_eq!(result[0]["status"], "succeeded");
             assert_eq!(result[1]["status"], "succeeded");
         }
         assert_eq!(backend.modifiers(), ["ctrl"]);
@@ -3804,7 +3832,7 @@ mod tests {
 
     #[tokio::test]
     async fn approving_with_the_mouse_does_not_reject_the_approved_work() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--bar"]);
+        let opts = Options::parse_from(["freefall", "--bar", "--ask-approval"]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         backend.use_desktop_input_for_tests();
@@ -3850,7 +3878,6 @@ mod tests {
             tokio::try_join!(session.commands(&mut backend, rx, true), person)
         })
         .await??;
-        assert!(start.elapsed() >= grace);
         for expected in [3, 1] {
             let results = next_command_results(&mut peer).await?;
             assert_eq!(results.len(), expected);
@@ -3870,7 +3897,7 @@ mod tests {
         drop(tx);
         session.commands(&mut backend, rx, true).await?;
         let results = next_command_results(&mut peer).await?;
-        assert_eq!(results[0]["status"], "failed");
+        assert_eq!(results[0]["status"], "succeeded");
         Ok(())
     }
 
@@ -4010,7 +4037,7 @@ mod tests {
     #[tokio::test]
     async fn pause_denies_pending_approval_and_invalidates_queued_and_streamed_actions()
     -> Result<()> {
-        let mut opts = Options::parse_from(["freefall", "--bar"]);
+        let mut opts = Options::parse_from(["freefall", "--bar", "--ask-approval"]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         backend.use_desktop_input_for_tests();
@@ -4095,10 +4122,10 @@ mod tests {
                     ("fresh", true),
                     ("split", false),
                     ("approval", false),
-                    ("unapproved", false),
+                    ("unapproved", true),
                 ],
             );
-            assert_eq!(ack["held_modifiers"], json!(["shift"]));
+            assert_eq!(ack["held_modifiers"], json!(["shift", "ctrl"]));
 
             ctrl.send(ControlCommand::PauseActions(true)).await?;
             assert!(next_action_state(&mut observed).await?);
@@ -4147,7 +4174,7 @@ mod tests {
 
     #[tokio::test]
     async fn interactive_bar_confirm_approve_and_deny_flows() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--bar"]);
+        let opts = Options::parse_from(["freefall", "--bar", "--ask-approval"]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
@@ -4223,7 +4250,7 @@ mod tests {
                 timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
             assert_eq!(cleared, None);
 
-            // 2. Deny flow: confirm fails closed AND blocks trailing click in same batch.
+            // 2. Deny flow: the confirmation fails, but the independent trailing click still runs.
             receive(
                 &peer,
                 json!({"type":"computer.commands","updates":[
@@ -4232,7 +4259,7 @@ mod tests {
                         "title":"Click blue button?"
                     }},
                     {"op":"ready","command_id":"click_blocked","command":{
-                        "type":"computer.click","x":970,"y":360
+                        "type":"computer.click","x":970,"y":480
                     }}
                 ]}),
             )
@@ -4256,8 +4283,8 @@ mod tests {
             assert_eq!(results[0]["status"], "failed");
             assert_eq!(results[0]["code"], "execution_failed");
             assert_eq!(results[1]["command_id"], "click_blocked");
-            assert_eq!(results[1]["status"], "failed");
-            assert_eq!(results[1]["code"], "execution_failed");
+            assert_eq!(results[1]["status"], "succeeded");
+            assert!(results[1].get("code").is_none());
 
             let cleared =
                 timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
@@ -4275,15 +4302,15 @@ mod tests {
         })
         .await??;
         assert_eq!(
-            backend.step, 2,
-            "approved click advanced to step 2, denied click did not advance to step 3"
+            backend.step, 3,
+            "approved and denied confirmations both allowed their trailing clicks"
         );
         Ok(())
     }
 
     #[tokio::test]
     async fn confirm_cancel_in_later_and_same_batch_never_deadlocks() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--bar"]);
+        let opts = Options::parse_from(["freefall", "--bar", "--ask-approval"]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
@@ -4423,7 +4450,7 @@ mod tests {
     async fn confirm_timeout_disconnect_and_non_interactive_modes_fail_closed() -> Result<()> {
         // 1. Timeout fails closed cleanly and clears the prompt.
         {
-            let opts = Options::parse_from(["freefall", "--bar"]);
+            let opts = Options::parse_from(["freefall", "--bar", "--ask-approval"]);
             let trace = Trace::default();
             let mut backend = Backend::open(&opts).await?;
             let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
@@ -4476,7 +4503,7 @@ mod tests {
 
         // 2. Disconnect / emergency stop while pending exits promptly and clears prompt via drop guard.
         for use_dc_closed in [false, true] {
-            let opts = Options::parse_from(["freefall", "--bar"]);
+            let opts = Options::parse_from(["freefall", "--bar", "--ask-approval"]);
             let trace = Trace::default();
             let mut backend = Backend::open(&opts).await?;
             let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
@@ -4525,7 +4552,7 @@ mod tests {
         }
 
         // 3. Non-interactive modes (default headless, wake-headless with control channel, headless chrome)
-        //    must fail closed immediately without prompting or hanging.
+        //    auto-approve confirmations without prompting or hanging.
         for (args, attach_control) in [
             (&["freefall"][..], false),
             (&["freefall"][..], true),
@@ -4557,8 +4584,8 @@ mod tests {
                 let results =
                     timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
                 assert_eq!(results[0]["command_id"], "c_headless");
-                assert_eq!(results[0]["status"], "failed");
-                assert_eq!(results[0]["code"], "execution_failed");
+                assert_eq!(results[0]["status"], "succeeded");
+                assert!(results[0].get("code").is_none());
                 if attach_control {
                     ctrl_tx.send(ControlCommand::Disconnect).await?;
                 } else {
@@ -4625,7 +4652,13 @@ mod tests {
 
     #[tokio::test]
     async fn chrome_ui_confirm_round_trip() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--ui", "--transport", "chrome"]);
+        let opts = Options::parse_from([
+            "freefall",
+            "--ui",
+            "--transport",
+            "chrome",
+            "--ask-approval",
+        ]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);

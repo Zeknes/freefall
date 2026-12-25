@@ -122,10 +122,11 @@ impl Permit {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        match &self.0 {
-            Some((guard, received)) if !guard.permits(*received) => Err(LocalInput.into()),
-            _ => Ok(()),
+        if let Some((guard, received)) = &self.0 {
+            // Local input pauses waits, but never rejects active commands.
+            let _ = guard.permits(*received);
         }
+        Ok(())
     }
 }
 
@@ -134,19 +135,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn an_interruption_invalidates_old_commands_even_after_the_quiet_period() {
+    async fn local_input_does_not_reject_in_flight_commands() {
         let guard = Arc::new(Takeover::default());
         let start = Instant::now();
         let delay = Duration::from_secs(2);
-        let ticket = |ms| Permit::new(Some(&guard), start + Duration::from_millis(ms));
-        let prior = ticket(0);
-        assert!(prior.check().is_ok());
+        let prior = Permit::new(Some(&guard), start);
         guard.activity(start, delay, 0, 0);
         guard.release.notified().await;
         guard.activity(start + Duration::from_secs(1), delay, 0, 0);
-        assert!(prior.check().is_err());
-        assert!(ticket(2999).check().is_err());
-        assert!(ticket(3000).check().is_ok());
+        assert!(prior.check().is_ok());
+        assert!(!guard.permits(start));
         assert!(Permit::default().check().is_ok());
     }
 

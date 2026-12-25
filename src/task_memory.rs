@@ -18,11 +18,11 @@ use uuid::Uuid;
 
 const CHUNK: usize = 32 * 1024;
 const PAGE: usize = 200;
-const MAX_STORE: usize = 32 << 20;
-const MAX_SNAPSHOT: usize = 7 << 20;
-const MAX_ITEMS: usize = 10_000;
-const MAX_RECENT_COMMITS: usize = 128;
-const RETENTION_DAYS: u64 = 30;
+const MAX_STORE: usize = 128 << 20;
+const MAX_SNAPSHOT: usize = 28 << 20;
+const MAX_ITEMS: usize = 50_000;
+const MAX_RECENT_COMMITS: usize = 512;
+const RETENTION_DAYS: u64 = 365;
 const LIFETIME: u64 = RETENTION_DAYS * 86_400;
 
 /// Signaling resolves the account after the session and peer have been paired.
@@ -300,7 +300,7 @@ impl Archive {
         }
         ensure!(
             serde_json::to_vec(&snapshot)?.len() <= MAX_SNAPSHOT,
-            "Task snapshot exceeds 7 MiB"
+            "Task snapshot exceeds 28 MiB"
         );
         Ok(snapshot)
     }
@@ -566,7 +566,10 @@ impl Store {
 
     fn save(path: &Path, next: &Archive) -> Result<()> {
         let bytes = serde_json::to_vec(next)?;
-        ensure!(bytes.len() <= MAX_STORE, "Local task memory exceeds 32 MiB");
+        ensure!(
+            bytes.len() <= MAX_STORE,
+            "Local task memory exceeds 128 MiB"
+        );
         let dir = path.parent().context("No archive directory")?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         #[cfg(unix)]

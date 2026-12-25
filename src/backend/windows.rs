@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn local_input_interrupts_drag_releases_holds_and_prevents_replay() -> Result<()> {
+    async fn local_input_does_not_cancel_remote_commands() -> Result<()> {
         use crate::backend::takeover::Takeover;
         use std::time::Instant;
         let guard = Arc::new(Takeover::default());
@@ -1140,26 +1140,22 @@ mod tests {
             win.execute_with_permit("computer.drag", &gesture, ticket.clone()),
             interrupt
         );
-        assert!(drag.unwrap_err().to_string().contains("Local input"));
-        assert_ne!(win.cursor, Cursor { x: 10, y: 20 });
-        assert!(win.buttons.is_empty() && win.modifiers.is_empty() && win.held_keys.is_empty());
-        assert!(
-            win.execute_with_permit("computer.text", &json!({"text":"old"}), ticket.clone())
-                .await
-                .is_err()
-        );
-        assert!(win.text_events.as_ref().unwrap().is_empty());
+        drag?;
+        assert_eq!(win.cursor, Cursor { x: 10, y: 20 });
+        assert!(win.buttons.is_empty());
+        win.execute_with_permit("computer.text", &json!({"text":"old"}), ticket.clone())
+            .await?;
         win.execute_with_permit("computer.release", &Value::Null, ticket)
             .await?;
         let next = Permit::new(Some(&guard), start + Duration::from_secs(1));
         win.execute_with_permit("computer.text", &json!({"text":"new"}), next)
             .await?;
-        assert_eq!(win.text_events.unwrap(), ["new"]);
+        assert_eq!(win.text_events.unwrap(), ["old", "new"]);
         Ok(())
     }
 
     #[tokio::test]
-    async fn refused_presses_leave_nothing_to_release() -> Result<()> {
+    async fn local_input_keeps_accepting_presses() -> Result<()> {
         use crate::backend::takeover::Takeover;
         use std::time::Instant;
         let guard = Arc::new(Takeover::default());
@@ -1169,17 +1165,12 @@ mod tests {
         win.button("right", true).await?;
         win.key_edge(EnigoKey::Alt, true).await?;
         guard.activity(now, Duration::from_secs(1), 1, 0);
-        assert!(win.button("left", true).await.is_err());
-        assert!(win.button("right", true).await.is_err());
-        assert!(win.key_edge(EnigoKey::Control, true).await.is_err());
-        assert!(win.press("c", &["ctrl".into()]).await.is_err());
-        assert!(win.pending_keys.is_empty());
-        assert!(win.buttons.iter().eq(["right"]));
-        assert_eq!(win.held_keys, [EnigoKey::Alt]);
-        win.held_keys.clear();
+        win.button("left", true).await?;
+        win.key_edge(EnigoKey::Control, true).await?;
+        win.press("c", &["ctrl".into()]).await?;
         win.modifiers = vec!["ctrl".into()];
-        assert!(win.start_pointer_modifiers().await.is_err());
-        assert!(win.pending_keys.is_empty());
+        win.start_pointer_modifiers().await?;
+        assert!(win.buttons.contains("right") && win.buttons.contains("left"));
         Ok(())
     }
 

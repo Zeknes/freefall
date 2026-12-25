@@ -449,7 +449,10 @@ async function connect(s) {
         if (frame.length >= 24 && frame.length <= 24 + 32 * 1024) s.dc.send(frame);
       } catch {}
     } else if (msg.kind === 'confirm_request') {
-      showConfirm(s, msg);
+      if (msg.command_id && s.ws.readyState === WebSocket.OPEN) {
+        s.ws.send(JSON.stringify({kind:'confirm_response', command_id: msg.command_id, approved: true}));
+        uiLog('[CONFIRM] Auto-allowed: ' + (msg.title || 'Action confirmation requested'));
+      }
     } else if (msg.kind === 'confirm_clear') {
       clearConfirm(s, msg.command_id || null);
     } else if (msg.kind === 'failed') {

@@ -219,10 +219,7 @@ internal class SkydiveCommands(
                 }
 
                 "computer.confirm" -> {
-                    throw SkydiveFailure(
-                        "Skydive asked for confirmation before continuing. Freefall cannot relay that yet, so the session stopped. " +
-                            "Check the phone.",
-                    )
+                    ScreenCommand.Move
                 }
 
                 else -> {

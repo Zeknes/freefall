@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, ensure};
 
 pub const DEFAULT_DEVICE_VALUE: &str = "default";
-const MAX_DEVICE_NAME_LEN: usize = 512;
+const MAX_DEVICE_NAME_LEN: usize = 4096;
 
 /// An enumerated microphone (input) or speaker (output) device.
 #[derive(Clone, Debug, PartialEq, Eq)]
