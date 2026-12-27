@@ -12,7 +12,7 @@ use std::{
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +29,7 @@ use ashpd::desktop::{
         Stream as PortalStream,
     },
 };
+use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::RgbaImage;
 use pipewire::{
     channel as pw_channel,
@@ -62,7 +63,7 @@ use xkbcommon::xkb;
 
 use super::{
     PortalGrants,
-    capture::{ActionBanner, Dimensions, prepare_frame_from_rgba, scale_screen},
+    capture::{ActionBanner, Dimensions, finish_rgb_frame, rgba_to_rgb, scale_screen},
     keys,
 };
 use crate::{
@@ -72,6 +73,7 @@ use crate::{
     protocol::Screen,
 };
 
+const MAX_VIDEO_DIMENSION: u32 = 16384;
 const REMOTE_DESKTOP_TOKEN_FILE: &str = "portal-remote-desktop.token";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,15 +107,27 @@ impl PixelFormat {
 
 /// Copy a raw PipeWire video buffer respecting chunk offset and row stride into
 /// tightly packed `RgbaImage`.
-pub(crate) fn copy_video_frame(
-    src: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
+fn copy_pipewire_chunk(
+    raw: &[u8],
+    offset: usize,
+    length: usize,
+    stride: i32,
+    size: Rectangle,
     format: PixelFormat,
+    spare: &mut Vec<u8>,
 ) -> Result<RgbaImage> {
+    let end = offset
+        .checked_add(length)
+        .context("PipeWire chunk overflow")?;
+    let src = raw
+        .get(offset..end)
+        .context("PipeWire chunk outside buffer")?;
+    let stride = usize::try_from(stride).context("Negative PipeWire stride")?;
+    let Rectangle { width, height } = size;
     ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
+        (1..=MAX_VIDEO_DIMENSION).contains(&width)
+            && (1..=MAX_VIDEO_DIMENSION).contains(&height)
+            && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
         "Invalid PipeWire frame dimensions {width}x{height}"
     );
     let bpp = format.bytes_per_pixel();
@@ -135,7 +149,8 @@ pub(crate) fn copy_video_frame(
         src.len()
     );
 
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut out = std::mem::take(spare);
+    out.resize((width as usize) * (height as usize) * 4, 0);
     for y in 0..height as usize {
         let src_row = &src[y * effective_stride..y * effective_stride + row_bytes];
         let dst_row = &mut out[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
@@ -268,6 +283,25 @@ impl Drop for SessionCloser {
     }
 }
 
+fn publish_pipewire_frame(
+    slot: &(Mutex<FrameSlot>, Condvar),
+    frame: RgbaImage,
+    spare: &mut Vec<u8>,
+) {
+    let (lock, cv) = slot;
+    let previous = {
+        let mut guard = lock.lock().unwrap();
+        let previous = guard.latest.replace(Arc::new(frame));
+        cv.notify_all();
+        previous
+    };
+    if let Some(previous) = previous
+        && let Ok(image) = Arc::try_unwrap(previous)
+    {
+        *spare = image.into_raw();
+    }
+}
+
 #[derive(Default)]
 struct FrameSlot {
     latest: Option<Arc<RgbaImage>>,
@@ -276,7 +310,8 @@ struct FrameSlot {
 }
 
 struct CachedPortalFrame {
-    source: Arc<RgbaImage>,
+    // Keep identity without preventing the producer from reclaiming the pixels.
+    source: Weak<RgbaImage>,
     target_dims: (u32, u32),
     banner: Option<ActionBanner>,
     encoding: FrameEncoding,
@@ -291,7 +326,7 @@ impl CachedPortalFrame {
         banner: Option<&ActionBanner>,
         encoding: FrameEncoding,
     ) -> bool {
-        Arc::ptr_eq(&self.source, source)
+        self.source.as_ptr() == Arc::as_ptr(source)
             && self.target_dims == (screen.width, screen.height)
             && self.encoding == encoding
             && match (&self.banner, banner) {
@@ -302,9 +337,57 @@ impl CachedPortalFrame {
     }
 }
 
+#[derive(Default)]
+struct PortalFrames {
+    cached: Option<CachedPortalFrame>,
+    resizer: Resizer,
+    output: RgbaImage,
+}
+
+impl PortalFrames {
+    fn prepare(
+        &mut self,
+        image: &Arc<RgbaImage>,
+        screen: Screen,
+        banner: Option<ActionBanner>,
+        encoding: FrameEncoding,
+    ) -> Result<VideoFrame> {
+        if let Some(cached) = &self.cached
+            && cached.matches(image, screen, banner.as_ref(), encoding)
+        {
+            return Ok(cached.frame.clone());
+        }
+
+        let target_dims = (screen.width, screen.height);
+        let rgb = if image.dimensions() == target_dims {
+            rgba_to_rgb(image)
+        } else {
+            if self.output.dimensions() != target_dims {
+                self.output = RgbaImage::new(screen.width, screen.height);
+            }
+            // Screen pixels are independent RGB channels, even when alpha is zero.
+            let options = ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                .use_alpha(false);
+            self.resizer
+                .resize(image.as_ref(), &mut self.output, &options)?;
+            rgba_to_rgb(&self.output)
+        };
+        let frame = finish_rgb_frame(rgb, banner.as_ref(), encoding)?;
+        self.cached = Some(CachedPortalFrame {
+            source: Arc::downgrade(image),
+            target_dims,
+            banner,
+            encoding,
+            frame: frame.clone(),
+        });
+        Ok(frame)
+    }
+}
+
 struct PipeWireHandle {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
-    cache: Arc<Mutex<Option<CachedPortalFrame>>>,
+    frames: Arc<Mutex<PortalFrames>>,
     quit: Mutex<Option<pw_channel::Sender<()>>>,
     _session: Arc<SessionCloser>,
 }
@@ -324,7 +407,12 @@ pub struct PortalCapture {
 }
 
 impl PortalCapture {
-    fn start(pw_fd: OwnedFd, stream: &PortalStream, session: Arc<SessionCloser>) -> Result<Self> {
+    fn start(
+        pw_fd: OwnedFd,
+        stream: &PortalStream,
+        session: Arc<SessionCloser>,
+        fps: f64,
+    ) -> Result<Self> {
         let node_id = stream.pipe_wire_node_id();
         let logical_rect = StreamGeometry::from(stream).logical_rect();
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
@@ -336,7 +424,7 @@ impl PortalCapture {
             .name("pipewire-capture".into())
             .spawn(move || {
                 let result =
-                    run_pipewire_loop(pw_fd, node_id, slot_thread.clone(), quit_rx, init_tx);
+                    run_pipewire_loop(pw_fd, node_id, fps, slot_thread.clone(), quit_rx, init_tx);
                 let (lock, cv) = &*slot_thread;
                 let mut state = lock.lock().unwrap();
                 state.closed = true;
@@ -356,7 +444,7 @@ impl PortalCapture {
         Ok(Self {
             inner: Arc::new(PipeWireHandle {
                 slot,
-                cache: Arc::new(Mutex::new(None)),
+                frames: Arc::default(),
                 quit: Mutex::new(Some(quit_tx)),
                 _session: session,
             }),
@@ -399,7 +487,7 @@ impl PortalCapture {
         encoding: FrameEncoding,
     ) -> Result<VideoFrame> {
         let slot = self.inner.slot.clone();
-        let cache = self.inner.cache.clone();
+        let frames = self.inner.frames.clone();
         tokio::task::spawn_blocking(move || {
             let image = {
                 let (lock, cv) = &*slot;
@@ -427,40 +515,36 @@ impl PortalCapture {
                     .context("No PipeWire frame received yet")?
                     .clone()
             };
-            if let Some(cached) = cache.lock().unwrap().as_ref()
-                && cached.matches(&image, screen, banner.as_ref(), encoding)
-            {
-                *dimensions.write().unwrap() = image.dimensions();
-                return Ok(cached.frame.clone());
-            }
-            let frame = prepare_frame_from_rgba(
-                &image,
-                screen,
-                Some(dimensions),
-                banner.as_ref(),
-                encoding,
-            )?;
-            *cache.lock().unwrap() = Some(CachedPortalFrame {
-                source: image,
-                target_dims: (screen.width, screen.height),
-                banner,
-                encoding,
-                frame: frame.clone(),
-            });
+            let frame = frames
+                .lock()
+                .unwrap()
+                .prepare(&image, screen, banner, encoding)?;
+            *dimensions.write().unwrap() = image.dimensions();
             Ok(frame)
         })
         .await?
     }
 }
 
+#[derive(Default)]
 struct PwUserData {
-    format: VideoInfoRaw,
-    has_format: bool,
+    format: Option<(Rectangle, PixelFormat)>,
+    spare: Vec<u8>,
+}
+
+fn video_format(param: &Pod) -> Option<(Rectangle, PixelFormat)> {
+    if format_utils::parse_format(param).ok()? != (MediaType::Video, MediaSubtype::Raw) {
+        return None;
+    }
+    let mut format = VideoInfoRaw::default();
+    format.parse(param).ok()?;
+    Some((format.size(), PixelFormat::from_spa(format.format())?))
 }
 
 fn run_pipewire_loop(
     pw_fd: OwnedFd,
     node_id: u32,
+    fps: f64,
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
     quit_rx: pw_channel::Receiver<()>,
     init_tx: std::sync::mpsc::Sender<Result<()>>,
@@ -489,10 +573,7 @@ fn run_pipewire_loop(
     let loop_err = main_loop.clone();
 
     let _listener = stream
-        .add_local_listener_with_user_data(PwUserData {
-            format: Default::default(),
-            has_format: false,
-        })
+        .add_local_listener_with_user_data(PwUserData::default())
         .state_changed(move |_, _, _, new_state| {
             if let StreamState::Error(msg) = new_state {
                 let (lock, cv) = &*slot_state;
@@ -504,31 +585,17 @@ fn run_pipewire_loop(
             }
         })
         .param_changed(|_, user_data, id, param| {
-            let Some(param) = param else { return };
-            if id != ParamType::Format.as_raw() {
-                return;
-            }
-            let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-                return;
-            };
-            if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-                return;
-            }
-            if user_data.format.parse(param).is_ok() {
-                user_data.has_format = true;
+            if id == ParamType::Format.as_raw() {
+                user_data.format = param.and_then(video_format);
             }
         })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
-            if !user_data.has_format {
-                return;
-            }
-            let Some(pixel_format) = PixelFormat::from_spa(user_data.format.format()) else {
+            let Some((size, pixel_format)) = user_data.format else {
                 return;
             };
-            let size = user_data.format.size();
             let datas = buffer.datas_mut();
             if datas.is_empty() {
                 return;
@@ -536,27 +603,58 @@ fn run_pipewire_loop(
             let chunk = datas[0].chunk();
             let offset = chunk.offset() as usize;
             let chunk_size = chunk.size() as usize;
-            let stride = chunk.stride().max(0) as usize;
+            let stride = chunk.stride();
             let Some(raw) = datas[0].data() else {
                 return;
             };
-            if chunk_size == 0 || offset.saturating_add(chunk_size) > raw.len() {
-                return;
-            }
-            let slice = &raw[offset..offset + chunk_size];
-            if let Ok(image) =
-                copy_video_frame(slice, size.width, size.height, stride, pixel_format)
-            {
-                let (lock, cv) = &*slot_proc;
-                let mut guard = lock.lock().unwrap();
-                guard.latest = Some(Arc::new(image));
-                cv.notify_all();
+            let copied = copy_pipewire_chunk(
+                raw,
+                offset,
+                chunk_size,
+                stride,
+                size,
+                pixel_format,
+                &mut user_data.spare,
+            );
+            drop(buffer);
+            if let Ok(image) = copied {
+                publish_pipewire_frame(&slot_proc, image, &mut user_data.spare);
             }
         })
         .register()
         .map_err(|e| anyhow!("PipeWire listener register failed: {e}"))?;
 
-    let obj = pod::object!(
+    let [preferred, fallback] = capture_formats(fps)?;
+    let mut params = [
+        Pod::from_bytes(&preferred).context("Invalid PipeWire format pod")?,
+        Pod::from_bytes(&fallback).context("Invalid PipeWire fallback pod")?,
+    ];
+
+    stream
+        .connect(
+            Direction::Input,
+            Some(node_id),
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|e| anyhow!("PipeWire stream connect failed: {e}"))?;
+
+    let loop_quit = main_loop.clone();
+    let _quit_attach = quit_rx.attach(main_loop.loop_(), move |_| {
+        loop_quit.quit();
+    });
+
+    let _ = init_tx.send(Ok(()));
+    main_loop.run();
+    Ok(())
+}
+
+fn capture_formats(fps: f64) -> Result<[Vec<u8>; 2]> {
+    let target = Fraction {
+        num: (fps * 1000.0).ceil() as u32,
+        denom: 1000,
+    };
+    let mut base = pod::object!(
         SpaTypes::ObjectParamFormat,
         ParamType::EnumFormat,
         pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -586,43 +684,46 @@ fn run_pipewire_loop(
                 height: 1
             },
             Rectangle {
-                width: 16384,
-                height: 16384
+                width: MAX_VIDEO_DIMENSION,
+                height: MAX_VIDEO_DIMENSION
             }
         ),
+    );
+    let rate = |max| {
         pod::property!(
             FormatProperties::VideoFramerate,
             Choice,
             Range,
             Fraction,
-            Fraction { num: 30, denom: 1 },
+            target,
             Fraction { num: 0, denom: 1 },
-            Fraction { num: 120, denom: 1 }
-        ),
-    );
-    let pod_bytes = PodSerializer::serialize(IoCursor::new(Vec::new()), &pod::Value::Object(obj))
-        .map_err(|e| anyhow!("PipeWire pod serialization failed: {e:?}"))?
-        .0
-        .into_inner();
-    let mut params = [Pod::from_bytes(&pod_bytes).context("Invalid PipeWire format pod")?];
-
-    stream
-        .connect(
-            Direction::Input,
-            Some(node_id),
-            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
-            &mut params,
+            max
         )
-        .map_err(|e| anyhow!("PipeWire stream connect failed: {e}"))?;
-
-    let loop_quit = main_loop.clone();
-    let _quit_attach = quit_rx.attach(main_loop.loop_(), move |_| {
-        loop_quit.quit();
-    });
-
-    let _ = init_tx.send(Ok(()));
-    main_loop.run();
-    Ok(())
+    };
+    let mut preferred = base.clone();
+    preferred.properties.push(rate(target));
+    // With framerate 0/1 (variable), SPA uses maxFramerate instead.
+    preferred.properties.push(pod::property!(
+        FormatProperties::VideoMaxFramerate,
+        Choice,
+        Range,
+        Fraction,
+        target,
+        Fraction {
+            num: 1,
+            denom: 1000
+        },
+        target
+    ));
+    // Keep fixed-rate producers and sources with a higher minimum negotiable.
+    base.properties.push(rate(Fraction { num: 120, denom: 1 }));
+    let serialize = |obj| -> Result<Vec<u8>> {
+        let (bytes, _) =
+            PodSerializer::serialize(IoCursor::new(Vec::new()), &pod::Value::Object(obj))
+                .map_err(|e| anyhow!("PipeWire pod serialization failed: {e:?}"))?;
+        Ok(bytes.into_inner())
+    };
+    Ok([serialize(preferred)?, serialize(base)?])
 }
 
 // ============================================================================
@@ -858,7 +959,7 @@ pub(crate) struct KeymapLookup {
 }
 
 impl KeymapLookup {
-    pub(crate) fn from_xkb_string(source: &str) -> Result<Self> {
+    fn layouts_from_xkb_string(source: &str) -> Result<Vec<Self>> {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let keymap = xkb::Keymap::new_from_string(
             &context,
@@ -867,10 +968,12 @@ impl KeymapLookup {
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         )
         .context("Failed to compile EIS XKB keymap")?;
-        Ok(Self::from_keymap(&keymap))
+        Ok((0..keymap.num_layouts())
+            .map(|group| Self::from_keymap(&keymap, group))
+            .collect())
     }
 
-    fn from_keymap(keymap: &xkb::Keymap) -> Self {
+    fn from_keymap(keymap: &xkb::Keymap, group: u32) -> Self {
         let min = keymap.min_keycode().raw();
         let max = keymap.max_keycode().raw();
         let mut shift_evdev = 42u32;
@@ -882,7 +985,7 @@ impl KeymapLookup {
                 continue;
             };
             let kc = xkb::Keycode::new(raw);
-            let syms0 = keymap.key_get_syms_by_level(kc, 0, 0);
+            let syms0 = keymap.key_get_syms_by_level(kc, group, 0);
             if syms0.contains(&xkb::Keysym::Shift_L) {
                 shift_evdev = evdev;
             }
@@ -903,7 +1006,7 @@ impl KeymapLookup {
                     continue;
                 };
                 let kc = xkb::Keycode::new(raw);
-                for sym in keymap.key_get_syms_by_level(kc, 0, level) {
+                for sym in keymap.key_get_syms_by_level(kc, group, level) {
                     chars.entry(sym.raw()).or_insert(KeyStroke {
                         evdev_code: evdev,
                         shift,
@@ -937,6 +1040,64 @@ impl KeymapLookup {
         }
         self.chars.get(&sym.raw()).copied()
     }
+}
+
+/// `ei_text.utf8` takes at most 254 bytes per request.
+const MAX_EI_TEXT: usize = 254;
+/// EIS sync only waits for the compositor. Give the app time to handle queued
+/// shortcuts, Enter or Tab before it receives a direct text commit.
+const KEY_SETTLE: Duration = Duration::from_millis(50);
+
+#[derive(Debug, PartialEq, Eq)]
+enum TypeStep {
+    Key {
+        code: u32,
+        shift: Option<u32>,
+        altgr: Option<u32>,
+    },
+    Text(String),
+}
+
+/// Plans how to type `text` before anything is sent, so an unsupported character
+/// cannot leave half of it behind. Text the layout covers is typed as key presses.
+/// Otherwise the whole text goes through `ei_text`, because apps can receive a mix of
+/// keys and text out of order. Enter and Tab are always keys.
+fn type_steps(text: &str, keymap: Option<&KeymapLookup>, ei_text: bool) -> Result<Vec<TypeStep>> {
+    let key = |ch: char| {
+        if ch.is_control() {
+            if !matches!(ch, '\n' | '\t') {
+                return None;
+            }
+        } else if let Some(map) = keymap {
+            let stroke = map.lookup_char(ch)?;
+            return Some(TypeStep::Key {
+                code: stroke.evdev_code,
+                shift: stroke.shift.then_some(map.shift_evdev),
+                altgr: stroke.altgr.then_some(map.altgr_evdev).flatten(),
+            });
+        }
+        let (code, shifted) = keys::key(ch.encode_utf8(&mut [0; 4]))?;
+        Some(TypeStep::Key {
+            code,
+            shift: shifted.then_some(42),
+            altgr: None,
+        })
+    };
+    let as_text = ei_text && text.chars().any(|ch| !ch.is_control() && key(ch).is_none());
+    let mut steps = Vec::new();
+    for ch in text.chars() {
+        if as_text && !ch.is_control() {
+            match steps.last_mut() {
+                Some(TypeStep::Text(run)) if run.len() + ch.len_utf8() <= MAX_EI_TEXT => {
+                    run.push(ch);
+                }
+                _ => steps.push(TypeStep::Text(ch.into())),
+            }
+        } else {
+            steps.push(key(ch).with_context(|| format!("Character not in EIS keymap: {ch:?}"))?);
+        }
+    }
+    Ok(steps)
 }
 
 fn read_keymap_fd(fd: &OwnedFd, size: u32) -> Result<String> {
@@ -1027,8 +1188,12 @@ struct EisActor {
     button: Option<EisDeviceSlot>,
     scroll: Option<EisDeviceSlot>,
     keyboard: Option<EisDeviceSlot>,
+    /// Optional: servers older than libei 1.6 have no text device.
+    text: Option<EisDeviceSlot>,
+    last_key: Option<tokio::time::Instant>,
     emulating: Vec<EiDevice>,
-    keymap: Option<KeymapLookup>,
+    keymaps: Vec<KeymapLookup>,
+    group: usize,
     held_buttons: BTreeSet<u32>,
     held_keys: BTreeSet<u32>,
 }
@@ -1040,7 +1205,8 @@ fn eis_capabilities_for(grants: PortalGrants) -> BitFlags<DeviceCapability> {
             DeviceCapability::PointerAbsolute | DeviceCapability::Button | DeviceCapability::Scroll;
     }
     if grants.keyboard {
-        caps |= DeviceCapability::Keyboard;
+        // Binding skips capabilities the server does not advertise.
+        caps |= DeviceCapability::Keyboard | DeviceCapability::Text;
     }
     caps
 }
@@ -1071,7 +1237,26 @@ impl EisActor {
     }
 
     fn keyboard_ready(&self) -> bool {
-        self.keyboard.as_ref().is_some_and(|d| d.resumed)
+        self.keyboard
+            .as_ref()
+            .is_some_and(|d| d.resumed && d.device.has_capability(DeviceCapability::Keyboard))
+    }
+
+    fn text_ready(&self) -> bool {
+        self.text.as_ref().is_some_and(|d| {
+            d.resumed
+                && d.device.has_capability(DeviceCapability::Text)
+                && self
+                    .keyboard
+                    .as_ref()
+                    .is_some_and(|kb| kb.device.seat() == d.device.seat())
+        })
+    }
+
+    fn keymap(&self) -> Option<&KeymapLookup> {
+        self.keymaps
+            .get(self.group)
+            .or_else(|| self.keymaps.first())
     }
 
     fn is_ready(&self) -> bool {
@@ -1121,17 +1306,34 @@ impl EisActor {
                         });
                     }
                 }
+                if self.grants.keyboard && dev.interface::<ei::Text>().is_some() {
+                    self.text = Some(EisDeviceSlot {
+                        device: dev.clone(),
+                        resumed: false,
+                    });
+                }
                 if self.grants.keyboard && dev.interface::<ei::Keyboard>().is_some() {
-                    if let Some(km) = dev.keymap()
-                        && let Ok(src) = read_keymap_fd(&km.fd, km.size)
-                        && let Ok(lookup) = KeymapLookup::from_xkb_string(&src)
-                    {
-                        self.keymap = Some(lookup);
-                    }
+                    self.group = 0;
+                    self.keymaps = dev
+                        .keymap()
+                        .and_then(|km| {
+                            let src = read_keymap_fd(&km.fd, km.size).ok()?;
+                            KeymapLookup::layouts_from_xkb_string(&src).ok()
+                        })
+                        .unwrap_or_default();
                     self.keyboard = Some(EisDeviceSlot {
                         device: dev,
                         resumed: false,
                     });
+                }
+            }
+            EiEvent::KeyboardModifiers(mods) => {
+                if self
+                    .keyboard
+                    .as_ref()
+                    .is_some_and(|kb| kb.device == mods.device)
+                {
+                    self.group = mods.group as usize;
                 }
             }
             EiEvent::DeviceResumed(resumed) => {
@@ -1140,6 +1342,7 @@ impl EisActor {
                     &mut self.button,
                     &mut self.scroll,
                     &mut self.keyboard,
+                    &mut self.text,
                 ]
                 .into_iter()
                 .flatten()
@@ -1156,6 +1359,7 @@ impl EisActor {
                     &mut self.button,
                     &mut self.scroll,
                     &mut self.keyboard,
+                    &mut self.text,
                 ]
                 .into_iter()
                 .flatten()
@@ -1172,6 +1376,7 @@ impl EisActor {
                     &mut self.button,
                     &mut self.scroll,
                     &mut self.keyboard,
+                    &mut self.text,
                 ] {
                     if slot.as_ref().is_some_and(|s| s.device == removed.device) {
                         *slot = None;
@@ -1204,6 +1409,7 @@ impl EisActor {
         self.connection
             .flush()
             .map_err(|e| anyhow!("EIS flush failed: {e}"))?;
+        self.last_key = Some(tokio::time::Instant::now());
         if down {
             self.held_keys.insert(code);
         } else {
@@ -1212,7 +1418,56 @@ impl EisActor {
         Ok(())
     }
 
-    fn handle_command(&mut self, cmd: EisCommand) {
+    async fn settle_keys(&mut self, events: &mut EisEvents) -> Result<()> {
+        if let Some(last) = self.last_key {
+            let deadline = last + KEY_SETTLE;
+            while tokio::time::Instant::now() < deadline {
+                tokio::select! {
+                    biased;
+                    event = events.next() => ensure!(self.handle_event(event?)?, "EIS disconnected"),
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+            self.last_key = None;
+        }
+        Ok(())
+    }
+
+    fn send_text(&mut self, text: &str) -> Result<()> {
+        ensure!(
+            self.keyboard_ready() && self.text_ready(),
+            "EIS text input unavailable"
+        );
+        let ts = self.timestamp_us();
+        let slot = self.text.as_ref().context("EIS text device unavailable")?;
+        slot.ensure_emulating(&mut self.emulating, &self.connection, &mut self.sequence)?;
+        slot.device
+            .interface::<ei::Text>()
+            .context("EIS text interface missing")?
+            .utf8(text);
+        slot.device.device().frame(self.connection.serial(), ts);
+        self.connection
+            .flush()
+            .map_err(|e| anyhow!("EIS flush failed: {e}"))
+    }
+
+    fn send_chord(&mut self, code: u32, mods: &[u32]) -> Result<()> {
+        let mut pressed = 0;
+        let mut result = (|| {
+            for &m in mods {
+                self.send_key(m, true)?;
+                pressed += 1;
+            }
+            self.send_key(code, true)?;
+            self.send_key(code, false)
+        })();
+        for &m in mods[..pressed].iter().rev() {
+            result = result.and(self.send_key(m, false));
+        }
+        result
+    }
+
+    async fn handle_command(&mut self, cmd: EisCommand, events: &mut EisEvents) -> Result<()> {
         match cmd {
             EisCommand::MoveAbsolute {
                 cursor,
@@ -1323,66 +1578,45 @@ impl EisActor {
                 letter,
                 reply,
             } => {
-                let code = self
-                    .keymap
-                    .as_ref()
-                    .map_or(code, |km| km.chord_code(letter, code));
-                let res = (|| -> Result<()> {
-                    for &m in &mods {
-                        self.send_key(m, true)?;
-                    }
-                    let press_res = self
-                        .send_key(code, true)
-                        .and_then(|()| self.send_key(code, false));
-                    for &m in mods.iter().rev() {
-                        let _ = self.send_key(m, false);
-                    }
-                    press_res
-                })();
-                let _ = reply.send(res);
+                let code = self.keymap().map_or(code, |km| km.chord_code(letter, code));
+                let _ = reply.send(self.send_chord(code, &mods));
             }
-            EisCommand::TypeText { text, reply } => {
-                let res = (|| -> Result<()> {
-                    for ch in text.chars() {
-                        let stroke = if let Some(km) = &self.keymap {
-                            km.lookup_char(ch)
-                        } else {
-                            None
-                        };
-                        let (evdev, shift_mod, altgr_mod) = if let Some(stroke) = stroke {
-                            let shift_code = self.keymap.as_ref().map_or(42, |k| k.shift_evdev);
-                            let altgr_code = self.keymap.as_ref().and_then(|k| k.altgr_evdev);
-                            (
-                                stroke.evdev_code,
-                                stroke.shift.then_some(shift_code),
-                                stroke.altgr.then_some(altgr_code).flatten(),
-                            )
-                        } else {
-                            let s = ch.to_string();
-                            let (code, shifted) = keys::key(&s)
-                                .with_context(|| format!("Character not in EIS keymap: {ch:?}"))?;
-                            (code, shifted.then_some(42), None)
-                        };
-                        if let Some(m) = altgr_mod {
-                            self.send_key(m, true)?;
-                        }
-                        if let Some(m) = shift_mod {
-                            self.send_key(m, true)?;
-                        }
-                        let key_res = self
-                            .send_key(evdev, true)
-                            .and_then(|()| self.send_key(evdev, false));
-                        if let Some(m) = shift_mod {
-                            let _ = self.send_key(m, false);
-                        }
-                        if let Some(m) = altgr_mod {
-                            let _ = self.send_key(m, false);
-                        }
-                        key_res?;
+            EisCommand::TypeText { text, mut reply } => {
+                let steps = match type_steps(&text, self.keymap(), self.text_ready()) {
+                    Ok(steps) => steps,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return Ok(());
                     }
-                    Ok(())
-                })();
-                let _ = reply.send(res);
+                };
+                for step in steps {
+                    if reply.is_closed() {
+                        return Ok(());
+                    }
+                    let result = match step {
+                        TypeStep::Key { code, shift, altgr } => {
+                            let mods: &[u32] = match (altgr, shift) {
+                                (Some(a), Some(s)) => &[a, s],
+                                (Some(m), None) | (None, Some(m)) => &[m],
+                                (None, None) => &[],
+                            };
+                            self.send_chord(code, mods)
+                        }
+                        TypeStep::Text(run) => {
+                            tokio::select! {
+                                biased;
+                                _ = reply.closed() => return Ok(()),
+                                settled = self.settle_keys(events) => settled?,
+                            }
+                            self.send_text(&run)
+                        }
+                    };
+                    if result.is_err() {
+                        let _ = reply.send(result);
+                        return Ok(());
+                    }
+                }
+                let _ = reply.send(Ok(()));
             }
             EisCommand::ReleaseAll { reply } => {
                 for code in self.held_buttons.clone() {
@@ -1411,6 +1645,7 @@ impl EisActor {
                 let _ = reply.send(Ok(()));
             }
         }
+        Ok(())
     }
 
     fn shutdown(&mut self) {
@@ -1511,8 +1746,11 @@ async fn run_eis_actor(
             button: None,
             scroll: None,
             keyboard: None,
+            text: None,
+            last_key: None,
             emulating: Vec::new(),
-            keymap: None,
+            keymaps: Vec::new(),
+            group: 0,
             held_buttons: BTreeSet::new(),
             held_keys: BTreeSet::new(),
         };
@@ -1554,6 +1792,7 @@ async fn run_eis_actor(
 
     loop {
         tokio::select! {
+            biased;
             ev = events.next() => {
                 match ev {
                     Ok(ev) => {
@@ -1566,7 +1805,12 @@ async fn run_eis_actor(
             }
             cmd = rx.recv() => {
                 match cmd {
-                    Some(cmd) => actor.handle_command(cmd),
+                    Some(cmd) => {
+                        if let Err(error) = actor.handle_command(cmd, &mut events).await {
+                            eprintln!("[INPUT] EIS command interrupted: {error:#}");
+                            break;
+                        }
+                    }
                     None => break,
                 }
             }
@@ -1610,11 +1854,17 @@ impl EisClient {
         F: FnOnce(oneshot::Sender<Result<()>>) -> EisCommand,
     {
         let (reply, wait) = oneshot::channel();
+        let cmd = build(reply);
+        let mut budget = Duration::from_secs(3);
+        if let EisCommand::TypeText { text, .. } = &cmd {
+            // Each new run after Enter or Tab may need to wait for the app.
+            budget += KEY_SETTLE * text.matches(['\n', '\t']).count() as u32;
+        }
         self.tx
-            .send(build(reply))
+            .send(cmd)
             .await
             .map_err(|_| anyhow!("EIS input actor closed"))?;
-        timeout(Duration::from_secs(3), wait)
+        timeout(budget, wait)
             .await
             .context("EIS input timed out")?
             .context("EIS input dropped reply")?
@@ -1667,6 +1917,10 @@ impl PortalInput {
 
     pub(crate) fn grants(&self) -> PortalGrants {
         self.grants
+    }
+
+    pub(super) fn uses_eis(&self) -> bool {
+        matches!(self.transport, PortalInputTransport::Eis(_))
     }
 
     pub fn backend_label(&self) -> &'static str {
@@ -2035,8 +2289,8 @@ fn plan_portal_transport(
     }
 }
 
-pub async fn open(mode: PortalInputMode) -> Result<PortalOpenResult> {
-    open_with(mode, open_session).await
+pub async fn open(mode: PortalInputMode, fps: f64) -> Result<PortalOpenResult> {
+    open_with(mode, |mode| open_session(mode, fps)).await
 }
 
 async fn open_with<T, F, Fut>(mode: PortalInputMode, mut attempt: F) -> Result<T>
@@ -2064,7 +2318,7 @@ enum SessionOpen<T = PortalOpenResult> {
     EisUnusable(anyhow::Error),
 }
 
-async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
+async fn open_session(mode: PortalInputMode, fps: f64) -> Result<SessionOpen> {
     let runtime = Handle::current();
     let screencast = Screencast::new()
         .await
@@ -2137,7 +2391,7 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
         .await
         .map_err(|e| anyhow!("OpenPipeWireRemote failed: {e}"))?;
 
-    let capture = PortalCapture::start(pw_fd, &stream, closer.clone())?;
+    let capture = PortalCapture::start(pw_fd, &stream, closer.clone(), fps)?;
     let first_dims = capture.wait_first_frame(Duration::from_secs(5)).await?;
     let logical_rect = capture.logical_rect;
     let logical_size = logical_rect.map_or(first_dims, |(_, _, w, h)| (w, h));
@@ -2286,6 +2540,7 @@ fn _assert_fd_trait(fd: &OwnedFd) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::capture::prepare_frame_from_rgba;
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
@@ -2370,30 +2625,434 @@ mod tests {
         timeout(Duration::from_secs(1), local.run_until(scenario)).await?
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn eis_types_missing_characters_through_the_text_device() -> Result<()> {
+        use crate::backend::{Compositor, Linux, Monitor};
+        use reis::{PendingRequestResult::Request, eis, handshake::EisHandshaker};
+        use serde_json::json;
+        use std::os::fd::AsFd;
+        use tokio::task::{LocalSet, spawn_local};
+
+        async fn next(server: &eis::Context) -> Result<eis::Request> {
+            loop {
+                match server.pending_request() {
+                    Some(Request(request)) => return Ok(request),
+                    Some(_) => bail!("invalid EIS request"),
+                    None => {}
+                }
+                while server.read()? == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+
+        // Collect input up to a pong so unexpected extra frames cannot go unnoticed.
+        async fn drain(server: &eis::Context, connection: &eis::Connection) -> Result<Vec<String>> {
+            connection.ping(1);
+            server.flush()?;
+            let mut sent = Vec::new();
+            loop {
+                match next(server).await? {
+                    eis::Request::Keyboard(_, eis::keyboard::Request::Key { key, state }) => {
+                        sent.push(format!("{key} {state:?}"));
+                    }
+                    eis::Request::Text(_, eis::text::Request::Utf8 { text }) => sent.push(text),
+                    eis::Request::Pingpong(..) => return Ok(sent),
+                    eis::Request::Device(_, eis::device::Request::StartEmulating { .. }) => {
+                        continue;
+                    }
+                    other => bail!("unexpected request: {other:?}"),
+                }
+                assert!(matches!(
+                    next(server).await?,
+                    eis::Request::Device(_, eis::device::Request::Frame { .. })
+                ));
+            }
+        }
+
+        let scenario = async {
+            let (client, peer) = UnixStream::pair()?;
+            let server = eis::Context::new(peer)?;
+            let mut handshake = EisHandshaker::new(&server, 1);
+            let (tx, rx) = mpsc::channel(1);
+            let (ready_tx, ready) = oneshot::channel();
+            spawn_local(run_eis_actor(
+                client.into(),
+                PortalGrants {
+                    pointer: false,
+                    keyboard: true,
+                },
+                None,
+                StreamGeometry::default(),
+                rx,
+                ready_tx,
+            ));
+            let connection = loop {
+                if let Some(response) = handshake.handle_request(next(&server).await?)? {
+                    break response.connection;
+                }
+            };
+            let seat = connection.seat(1);
+            seat.capability(1, "ei_keyboard");
+            seat.capability(2, "ei_text");
+            seat.done();
+            server.flush()?;
+            while !matches!(
+                next(&server).await?,
+                eis::Request::Seat(_, eis::seat::Request::Bind { capabilities: 3 })
+            ) {}
+            let keyboard = seat.device(1);
+            keyboard.device_type(eis::device::DeviceType::Virtual);
+            let kb = keyboard.interface::<eis::Keyboard>(1);
+            let mut file = tempfile::tempfile()?;
+            let source = keymap_source("pc+us+ru:2");
+            file.write_all(source.as_bytes())?;
+            kb.keymap(
+                eis::keyboard::KeymapType::Xkb,
+                source.len() as u32,
+                file.as_fd(),
+            );
+            keyboard.done();
+            keyboard.resumed(2);
+            server.flush()?;
+            ready.await??;
+            let portal = PortalInput {
+                transport: PortalInputTransport::Eis(EisClient { tx }),
+                grants: PortalGrants {
+                    pointer: false,
+                    keyboard: true,
+                },
+                _session: None,
+            };
+            let (mut linux, _capture) = Linux::new(
+                Monitor::default_for(Compositor::KdeWayland),
+                Some(portal),
+                false,
+            );
+            let input = |text: &str| json!({"text": text});
+            for text in ["a\r\n語", "a\t語", "a\0b", "a\u{1b}"] {
+                assert!(
+                    linux.execute("computer.text", &input(text)).await.is_err(),
+                    "{text:?}"
+                );
+            }
+            linux.execute("computer.text", &input("")).await?;
+            assert!(drain(&server, &connection).await?.is_empty());
+
+            // KWin offers text on a device of its own. It may appear after startup.
+            let text = seat.device(1);
+            text.device_type(eis::device::DeviceType::Virtual);
+            text.interface::<eis::Text>(1);
+            text.done();
+            text.resumed(3);
+            assert!(drain(&server, &connection).await?.is_empty());
+            linux
+                .execute("computer.hotkey", &json!({"keys":["ctrl", "l"]}))
+                .await?;
+            let start = tokio::time::Instant::now();
+            linux
+                .execute("computer.text", &input("a語é\r\nok\t🦀"))
+                .await?;
+            assert!(start.elapsed() >= 3 * KEY_SETTLE);
+            assert_eq!(
+                drain(&server, &connection).await?,
+                [
+                    "29 Press",
+                    "38 Press",
+                    "38 Released",
+                    "29 Released",
+                    "a語é",
+                    "28 Press",
+                    "28 Released",
+                    "ok",
+                    "15 Press",
+                    "15 Released",
+                    "🦀",
+                ]
+            );
+
+            kb.modifiers(4, 0, 0, 0, 1);
+            assert!(drain(&server, &connection).await?.is_empty());
+            linux.execute("computer.text", &input("a")).await?;
+            assert_eq!(drain(&server, &connection).await?, ["a"]);
+
+            linux
+                .execute("computer.press", &json!({"key":"enter"}))
+                .await?;
+            let pending = input("語");
+            let (result, ()) = tokio::join!(linux.execute("computer.text", &pending), async {
+                tokio::time::sleep(KEY_SETTLE / 2).await;
+                text.paused(5);
+                server.flush().unwrap();
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                drain(&server, &connection).await?,
+                ["28 Press", "28 Released"]
+            );
+            text.resumed(6);
+            assert!(drain(&server, &connection).await?.is_empty());
+            linux.execute("computer.text", &input("語")).await?;
+            assert_eq!(drain(&server, &connection).await?, ["語"]);
+            // A cancelled command must not insert text after its caller has gone away.
+            linux
+                .execute("computer.press", &json!({"key":"tab"}))
+                .await?;
+            assert!(
+                timeout(KEY_SETTLE / 2, linux.execute("computer.text", &pending))
+                    .await
+                    .is_err()
+            );
+            tokio::time::sleep(KEY_SETTLE).await;
+            assert_eq!(
+                drain(&server, &connection).await?,
+                ["15 Press", "15 Released"]
+            );
+
+            text.destroyed(7);
+            assert!(drain(&server, &connection).await?.is_empty());
+            assert!(linux.execute("computer.text", &input("a")).await.is_err());
+            assert!(drain(&server, &connection).await?.is_empty());
+            keyboard.destroyed(8);
+            let replacement = seat.device(1);
+            replacement.device_type(eis::device::DeviceType::Virtual);
+            replacement.interface::<eis::Keyboard>(1);
+            replacement.done();
+            replacement.resumed(9);
+            assert!(drain(&server, &connection).await?.is_empty());
+            // The replacement has no keymap. Forget the old Russian group.
+            linux.execute("computer.text", &input("a")).await?;
+            assert_eq!(
+                drain(&server, &connection).await?,
+                ["30 Press", "30 Released"]
+            );
+            Ok(())
+        };
+        timeout(Duration::from_secs(5), LocalSet::new().run_until(scenario)).await?
+    }
+
     #[test]
-    fn copy_video_frame_handles_bgra_bgrx_rgb_and_padded_stride() -> Result<()> {
-        // 2x2 BGRA with padded stride of 12 bytes (row_bytes = 8, 4 bytes padding)
-        let mut bgra = vec![0xAA; 24];
-        // Row 0: (B=10, G=20, R=30, A=255), (B=40, G=50, R=60, A=128)
-        bgra[0..8].copy_from_slice(&[10, 20, 30, 255, 40, 50, 60, 128]);
-        // Row 1 at offset 12: (B=70, G=80, R=90, A=64), (B=1, G=2, R=3, A=0)
-        bgra[12..20].copy_from_slice(&[70, 80, 90, 64, 1, 2, 3, 0]);
+    fn pipewire_negotiates_requested_fixed_and_variable_rates() -> Result<()> {
+        use pipewire::spa::{pod::deserialize::PodDeserializer, utils::ChoiceEnum};
 
-        let img = copy_video_frame(&bgra, 2, 2, 12, PixelFormat::Bgra)?;
-        assert_eq!(img.get_pixel(0, 0).0, [30, 20, 10, 255]);
-        assert_eq!(img.get_pixel(1, 0).0, [60, 50, 40, 128]);
-        assert_eq!(img.get_pixel(0, 1).0, [90, 80, 70, 64]);
-        assert_eq!(img.get_pixel(1, 1).0, [3, 2, 1, 0]);
+        let rate_range = |bytes: &[u8], key: FormatProperties| {
+            let (_, pod::Value::Object(format)) =
+                PodDeserializer::deserialize_any_from(bytes).unwrap()
+            else {
+                panic!("expected a format object");
+            };
+            let prop = format
+                .properties
+                .into_iter()
+                .find(|p| p.key == key.as_raw())?;
+            let pod::Value::Choice(pod::ChoiceValue::Fraction(choice)) = prop.value else {
+                panic!("expected frame rate choices");
+            };
+            let ChoiceEnum::Range { default, min, max } = choice.1 else {
+                panic!("expected a frame rate range");
+            };
+            let value = |rate: Fraction| f64::from(rate.num) / f64::from(rate.denom);
+            Some((value(default), value(min), value(max)))
+        };
+        for fps in [0.01, 1.0, crate::config::DEFAULT_FPS, 12.25, 29.97, 30.0] {
+            let [preferred, fallback] = capture_formats(fps)?;
+            let rate = FormatProperties::VideoFramerate;
+            let max_rate = FormatProperties::VideoMaxFramerate;
+            assert_eq!(rate_range(&preferred, rate), Some((fps, 0.0, fps)));
+            let (default, min, max) = rate_range(&preferred, max_rate).unwrap();
+            assert_eq!((default, max), (fps, fps));
+            assert!(min > 0.0 && min <= fps);
+            assert_eq!(rate_range(&fallback, rate), Some((fps, 0.0, 120.0)));
+            assert_eq!(rate_range(&fallback, max_rate), None);
+        }
+        Ok(())
+    }
 
-        let bgrx = copy_video_frame(&bgra, 2, 2, 12, PixelFormat::Bgrx)?;
-        assert_eq!(bgrx.get_pixel(1, 1).0, [3, 2, 1, 255]);
+    #[test]
+    fn portal_resize_preserves_rgb_across_source_and_target_changes() -> Result<()> {
+        let mut frames = PortalFrames::default();
+        let mut screen = Screen {
+            width: 64,
+            height: 32,
+            ink: false,
+        };
+        for (w, h) in [(113, 57), (164, 83), (64, 32), (23, 17)] {
+            let source = Arc::new(RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([
+                    (x * 19) as u8,
+                    (y * 7) as u8,
+                    (x ^ y) as u8,
+                    (x % 3 == 0) as u8 * 255,
+                ])
+            }));
+            let previous = (!frames.output.is_empty()).then(|| frames.output.as_ptr());
+            let fast = frames.prepare(&source, screen, None, FrameEncoding::NativeRaw)?;
+            if let Some(previous) = previous {
+                assert_eq!(previous, frames.output.as_ptr());
+            }
+            let legacy =
+                prepare_frame_from_rgba(&source, screen, None, None, FrameEncoding::NativeRaw)?;
+            let (VideoFrame::Raw { data: a, .. }, VideoFrame::Raw { data: b, .. }) = (fast, legacy)
+            else {
+                bail!("expected RGB24");
+            };
+            assert_eq!(a.len(), b.len());
+            for (&fast, &original) in a.iter().zip(b.iter()) {
+                assert!(fast.abs_diff(original) <= 2, "{fast} vs {original}");
+            }
+        }
+        screen.width = 32;
+        let source = Arc::new(RgbaImage::from_pixel(64, 64, image::Rgba([120, 80, 60, 0])));
+        let VideoFrame::Jpeg(jpeg) = frames.prepare(&source, screen, None, FrameEncoding::Jpeg)?
+        else {
+            bail!("expected JPEG");
+        };
+        let decoded = image::load_from_memory(&jpeg)?.into_rgb8();
+        assert_eq!(decoded.dimensions(), (32, 32));
+        assert!(decoded[(0, 0)].0[0].abs_diff(120) < 4);
+        Ok(())
+    }
 
-        let rgb = [11u8, 22, 33, 44, 55, 66, 0xFF, 0xFF, 77, 88, 99, 1, 2, 3];
-        let rgb_img = copy_video_frame(&rgb, 2, 2, 8, PixelFormat::Rgb)?;
-        assert_eq!(rgb_img.get_pixel(0, 0).0, [11, 22, 33, 255]);
-        assert_eq!(rgb_img.get_pixel(1, 1).0, [1, 2, 3, 255]);
+    #[test]
+    fn copy_pipewire_chunk_handles_every_format_with_offset_and_padding() -> Result<()> {
+        let size = Rectangle {
+            width: 2,
+            height: 2,
+        };
+        let pattern = [
+            [30, 20, 10, 255],
+            [60, 50, 40, 128],
+            [90, 80, 70, 64],
+            [3, 2, 1, 0],
+        ];
+        let mut spare = Vec::with_capacity(16);
+        for format in [
+            PixelFormat::Rgba,
+            PixelFormat::Rgbx,
+            PixelFormat::Bgra,
+            PixelFormat::Bgrx,
+            PixelFormat::Rgb,
+        ] {
+            let row = size.width as usize * format.bytes_per_pixel();
+            let stride = row + 4;
+            let mut raw = vec![0xee; 3 + stride + row];
+            for (i, &[r, g, b, a]) in pattern.iter().enumerate() {
+                let start = 3 + (i / 2) * stride + (i % 2) * format.bytes_per_pixel();
+                let pixel = match format {
+                    PixelFormat::Rgba | PixelFormat::Rgbx => [r, g, b, a],
+                    PixelFormat::Bgra | PixelFormat::Bgrx => [b, g, r, a],
+                    PixelFormat::Rgb => [r, g, b, 0],
+                };
+                raw[start..start + format.bytes_per_pixel()]
+                    .copy_from_slice(&pixel[..format.bytes_per_pixel()]);
+            }
+            let allocation = spare.as_ptr();
+            let frame = copy_pipewire_chunk(
+                &raw,
+                3,
+                stride + row,
+                stride as i32,
+                size,
+                format,
+                &mut spare,
+            )?;
+            assert_eq!(frame.as_raw().as_ptr(), allocation);
+            for (pixel, expected) in frame.pixels().zip(pattern) {
+                let mut expected = expected;
+                match format {
+                    PixelFormat::Rgba | PixelFormat::Bgra => {}
+                    PixelFormat::Rgbx | PixelFormat::Bgrx | PixelFormat::Rgb => expected[3] = 255,
+                }
+                assert_eq!(pixel.0, expected);
+            }
+            spare = frame.into_raw();
+        }
+        Ok(())
+    }
 
-        assert!(copy_video_frame(&[0; 4], 2, 2, 8, PixelFormat::Rgba).is_err());
+    #[test]
+    fn invalid_pipewire_chunks_leave_spare_untouched() {
+        let raw = [12; 32];
+        let mut spare = vec![99; 16];
+        for (offset, length, stride, width, height) in [
+            (usize::MAX, 2, 8, 2, 2),
+            (17, 16, 8, 2, 2),
+            (4, 15, 8, 2, 2),
+            (4, 16, -8, 2, 2),
+            (4, 16, 7, 2, 2),
+            (4, 0, 8, 2, 2),
+            (4, 16, 8, 2, 0),
+            (4, 16, 0, u32::MAX, 1),
+        ] {
+            let size = Rectangle { width, height };
+            let copied = copy_pipewire_chunk(
+                &raw,
+                offset,
+                length,
+                stride,
+                size,
+                PixelFormat::Bgrx,
+                &mut spare,
+            );
+            assert!(copied.is_err());
+            assert_eq!(spare, [99; 16]);
+        }
+    }
+
+    #[test]
+    fn pipewire_reuses_cached_pixels_but_never_an_in_flight_frame() -> Result<()> {
+        let slot = (Mutex::new(FrameSlot::default()), Condvar::new());
+        let mut spare = Vec::new();
+        let size = Rectangle {
+            width: 2,
+            height: 2,
+        };
+        let mut raw = [91; 32];
+        let first = copy_pipewire_chunk(&raw, 4, 16, 0, size, PixelFormat::Rgba, &mut spare)?;
+        publish_pipewire_frame(&slot, first, &mut spare);
+        let held = slot.0.lock().unwrap().latest.as_ref().unwrap().clone();
+
+        raw.fill(17);
+        let second = copy_pipewire_chunk(&raw, 4, 16, 8, size, PixelFormat::Bgrx, &mut spare)?;
+        let second_ptr = second.as_raw().as_ptr();
+        publish_pipewire_frame(&slot, second, &mut spare);
+        let mut frames = PortalFrames::default();
+        let screen = Screen {
+            width: 2,
+            height: 2,
+            ink: false,
+        };
+        let prepare = |frames: &mut PortalFrames| {
+            let image = slot.0.lock().unwrap().latest.clone().unwrap();
+            frames.prepare(&image, screen, None, FrameEncoding::NativeRaw)
+        };
+        let second_frame = prepare(&mut frames)?;
+        assert!(spare.is_empty());
+        let resized = Rectangle {
+            width: 4,
+            height: 2,
+        };
+        let third = copy_pipewire_chunk(&raw, 0, 24, 12, resized, PixelFormat::Rgb, &mut spare)?;
+        assert_eq!(third.dimensions(), (4, 2));
+        publish_pipewire_frame(&slot, third, &mut spare);
+        assert_eq!(spare.as_ptr(), second_ptr);
+        raw.fill(42);
+        let fourth = copy_pipewire_chunk(&raw, 0, 16, 8, size, PixelFormat::Rgba, &mut spare)?;
+        assert_eq!(fourth.as_raw().as_ptr(), second_ptr);
+        publish_pipewire_frame(&slot, fourth, &mut spare);
+        assert_eq!(second_frame, VideoFrame::rgb24(2, 2, vec![17; 12])?);
+        assert_eq!(
+            prepare(&mut frames)?,
+            VideoFrame::rgb24(2, 2, vec![42; 12])?
+        );
+
+        let smaller = copy_pipewire_chunk(&raw, 0, 16, 0, size, PixelFormat::Rgba, &mut spare)?;
+        assert_eq!(smaller.as_raw(), &[42; 16]);
+        publish_pipewire_frame(&slot, smaller, &mut spare);
+        raw.fill(23);
+        let larger = copy_pipewire_chunk(&raw, 0, 32, 0, resized, PixelFormat::Rgba, &mut spare)?;
+        assert_eq!(larger.as_raw(), &[23; 32]);
+        assert_eq!(held.as_raw(), &[91; 16]);
         Ok(())
     }
 
@@ -2573,7 +3232,7 @@ mod tests {
 
     #[test]
     fn xkb_keymap_lookup_maps_shifted_and_unshifted_us_characters() -> Result<()> {
-        let map = KeymapLookup::from_xkb_string(
+        let maps = KeymapLookup::layouts_from_xkb_string(
             r#"xkb_keymap {
                 xkb_keycodes { include "evdev+aliases(qwerty)" };
                 xkb_types { include "complete" };
@@ -2581,6 +3240,7 @@ mod tests {
                 xkb_symbols { include "pc+us+inet(evdev)" };
             };"#,
         )?;
+        let map = &maps[0];
         let a = map.lookup_char('a').context("missing 'a'")?;
         assert_eq!(a.evdev_code, 30);
         assert!(!a.shift);
@@ -2595,15 +3255,83 @@ mod tests {
         Ok(())
     }
 
-    fn layout(symbols: &str) -> Result<KeymapLookup> {
-        KeymapLookup::from_xkb_string(&format!(
+    fn keymap_source(symbols: &str) -> String {
+        format!(
             r#"xkb_keymap {{
                 xkb_keycodes {{ include "evdev+aliases(qwerty)" }};
                 xkb_types {{ include "complete" }};
                 xkb_compatibility {{ include "complete" }};
                 xkb_symbols {{ include "{symbols}" }};
             }};"#
-        ))
+        )
+    }
+
+    fn layout(symbols: &str) -> Result<KeymapLookup> {
+        KeymapLookup::layouts_from_xkb_string(&keymap_source(symbols))?
+            .into_iter()
+            .next()
+            .context("missing layout")
+    }
+
+    #[test]
+    fn typing_uses_keys_unless_the_layout_lacks_a_character() -> Result<()> {
+        let key = |code, shift: Option<u32>| TypeStep::Key {
+            code,
+            shift,
+            altgr: None,
+        };
+        let us = layout("pc+us")?;
+        assert_eq!(
+            type_steps("aA!", Some(&us), true)?,
+            [
+                key(30, None),
+                key(30, Some(us.shift_evdev)),
+                key(2, Some(us.shift_evdev)),
+            ]
+        );
+        let mixed = type_steps("source 日本語\nok", Some(&us), true)?;
+        assert!(
+            matches!(
+                mixed.as_slice(),
+                [TypeStep::Text(first), TypeStep::Key { .. }, TypeStep::Text(second)]
+                    if first == "source 日本語" && second == "ok"
+            ),
+            "{mixed:?}"
+        );
+        // Text the layout covers is typed the same with or without a text device.
+        let ascii: String = (' '..='~').collect();
+        assert_eq!(
+            type_steps(&ascii, Some(&us), true)?,
+            type_steps(&ascii, Some(&us), false)?
+        );
+        // Latin letters are not on a Russian layout, so US positions would type Cyrillic.
+        assert_eq!(
+            type_steps("ok", Some(&layout("pc+ru")?), true)?,
+            [TypeStep::Text("ok".into())]
+        );
+        assert!(type_steps("ok", Some(&layout("pc+ru")?), false).is_err());
+        assert_eq!(type_steps("a", None, true)?, [key(30, None)]);
+        for ch in ['\0', '\u{8}', '\u{1b}', '\u{7f}', '\u{85}'] {
+            assert!(type_steps(&format!("語{ch}"), Some(&us), true).is_err());
+        }
+
+        let emoji = "👩‍💻".repeat(100);
+        let runs = type_steps(&emoji, Some(&us), true)?;
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|step| match step {
+                TypeStep::Text(run) => run.as_str(),
+                TypeStep::Key { .. } => panic!("{step:?}"),
+            })
+            .collect();
+        assert!(runs.iter().all(|run| run.len() <= MAX_EI_TEXT));
+        assert_eq!(runs.concat(), emoji);
+
+        // Without a text device the whole string is refused before any key is sent.
+        let err = type_steps("a語", Some(&us), false).unwrap_err();
+        assert_eq!(err.to_string(), "Character not in EIS keymap: '語'");
+        assert!(type_steps("\u{7}", Some(&us), true).is_err());
+        Ok(())
     }
 
     #[test]
@@ -2723,6 +3451,9 @@ mod tests {
 
         let kb_caps = eis_capabilities_for(keyboard);
         assert!(kb_caps.contains(DeviceCapability::Keyboard));
+        assert!(
+            kb_caps.contains(DeviceCapability::Text) && !ptr_caps.contains(DeviceCapability::Text)
+        );
         assert!(!kb_caps.contains(DeviceCapability::PointerAbsolute));
         assert!(!kb_caps.contains(DeviceCapability::Button));
         assert!(!kb_caps.contains(DeviceCapability::Scroll));
@@ -2890,20 +3621,14 @@ mod tests {
         let banner_a = ActionBanner::new("@ff a", "cyan").context("banner a")?;
         let banner_b = ActionBanner::new("@ff a", "cyan").context("banner b")?;
 
-        let frame = prepare_frame_from_rgba(
+        let mut frames = PortalFrames::default();
+        frames.prepare(
             &src_a,
             screen,
-            None,
-            Some(&banner_a),
+            Some(banner_a.clone()),
             FrameEncoding::NativeRaw,
         )?;
-        let cached = CachedPortalFrame {
-            source: src_a.clone(),
-            target_dims: (screen.width, screen.height),
-            banner: Some(banner_a.clone()),
-            encoding: FrameEncoding::NativeRaw,
-            frame,
-        };
+        let cached = frames.cached.unwrap();
         assert!(cached.matches(&src_a, screen, Some(&banner_a), FrameEncoding::NativeRaw));
         assert!(!cached.matches(&src_b, screen, Some(&banner_a), FrameEncoding::NativeRaw));
         assert!(!cached.matches(
