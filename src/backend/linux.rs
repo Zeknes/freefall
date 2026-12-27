@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -17,7 +17,7 @@ use tokio::{
 #[cfg(target_os = "linux")]
 use super::portal::PortalInput;
 use super::{
-    PortalGrants,
+    PortalGrants, bindings,
     capture::{Capture, Compositor, DisplayTarget, Monitor, Source},
     keys,
 };
@@ -73,6 +73,19 @@ pub(crate) enum InputBackend {
 
 fn hyprctl_dispatch_succeeded(output: &str) -> bool {
     output.trim().eq_ignore_ascii_case("ok")
+}
+
+fn dms_ipc_succeeded(out: &str) -> bool {
+    let lower = out.trim().to_ascii_lowercase();
+    ![
+        "target not found",
+        "failed",
+        "error",
+        "not running",
+        "no running",
+    ]
+    .iter()
+    .any(|err| lower.contains(err))
 }
 
 pub(crate) fn select_input_backend(
@@ -174,9 +187,14 @@ enum HyprlandTarget {
     DmsLauncher,
 }
 
-async fn launcher_status() -> Result<Value> {
-    let data = run("dms", &["ipc", "call", "island", "status"]).await?;
-    Ok(serde_json::from_str(&data)?)
+async fn launcher_status() -> Result<Option<Value>> {
+    let Ok(data) = run("dms", &["ipc", "call", "island", "status"]).await else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        return Ok(None);
+    };
+    Ok(value.is_object().then_some(value))
 }
 
 impl HyprlandTarget {
@@ -205,7 +223,9 @@ impl HyprlandTarget {
 
     async fn check(&self) -> Result<()> {
         let focused = match self {
-            Self::DmsLauncher => launcher_status().await?["launcherInputFocused"] == true,
+            Self::DmsLauncher => launcher_status()
+                .await?
+                .is_some_and(|status| status["launcherInputFocused"] == true),
             _ => Self::active().await? == *self,
         };
         ensure!(focused, "Hyprland keyboard focus changed");
@@ -266,6 +286,9 @@ pub struct Linux {
     pointer_invalid: bool,
     launcher: Option<Child>,
     dms: bool,
+    dms_island: bool,
+    dms_query_sent: bool,
+    niri_bindings: HashMap<(u32, String), bindings::NiriBindAction>,
     legacy_dispatch: bool,
     typewriter: bool,
     buttons: BTreeSet<String>,
@@ -283,6 +306,11 @@ impl Linux {
             epoch,
             monitor: monitor.clone(),
         }));
+        let niri_bindings = if monitor.compositor == Compositor::Niri {
+            bindings::discover_niri().dispatch
+        } else {
+            HashMap::new()
+        };
         let linux = Self {
             capture: send,
             epoch,
@@ -296,6 +324,9 @@ impl Linux {
             pointer_invalid: false,
             launcher: None,
             dms: false,
+            dms_island: false,
+            dms_query_sent: false,
+            niri_bindings,
             legacy_dispatch: false,
             typewriter,
             buttons: BTreeSet::new(),
@@ -330,6 +361,9 @@ impl Linux {
         matches!(self.devices, WaylandDevices::Running { dirty: true, .. })
     }
 
+    fn sway(&self) -> bool {
+        self.monitor.compositor == Compositor::Sway
+    }
     fn niri(&self) -> bool {
         self.monitor.compositor == Compositor::Niri
     }
@@ -492,8 +526,15 @@ impl Linux {
         Ok(())
     }
 
+    fn clear_dms_launcher(&mut self) {
+        self.dms = false;
+        self.dms_island = false;
+        self.dms_query_sent = false;
+    }
+
     pub(super) async fn prepare_action(&mut self) -> Result<()> {
         self.check_input()?;
+        self.clear_dms_launcher();
         if self.niri() {
             ensure!(self.capture.borrow().is_some(), "Niri display unavailable");
             if self.has_holds() || self.dirty() {
@@ -1047,6 +1088,40 @@ impl Linux {
         Ok(())
     }
 
+    async fn dispatch_niri_binding(&mut self, action: &bindings::NiriBindAction) -> Result<()> {
+        if matches!(
+            bindings::dms_ipc_target(action).as_deref(),
+            Some("spotlight" | "launcher")
+        ) {
+            return Box::pin(self.open_launcher()).await;
+        }
+        self.clear_dms_launcher();
+        match action {
+            bindings::NiriBindAction::Spawn(argv) => {
+                let mut args = vec!["msg", "action", "spawn", "--"];
+                args.extend(argv.iter().map(String::as_str));
+                run("niri", &args).await?;
+                Ok(())
+            }
+            bindings::NiriBindAction::SpawnSh(cmd) => {
+                run("niri", &["msg", "action", "spawn-sh", "--", cmd]).await?;
+                Ok(())
+            }
+            bindings::NiriBindAction::Action(action_args) => {
+                let Some((name, rest)) = action_args.split_first() else {
+                    return Ok(());
+                };
+                let mut args = vec!["msg", "action", name.as_str()];
+                if rest.iter().any(|arg| arg.starts_with('-')) {
+                    args.push("--");
+                }
+                args.extend(rest.iter().map(String::as_str));
+                run("niri", &args).await?;
+                Ok(())
+            }
+        }
+    }
+
     async fn press(&mut self, key: &str, mods: &[String]) -> Result<()> {
         self.press_with_target(key, mods, None).await
     }
@@ -1092,13 +1167,25 @@ impl Linux {
             "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
         );
         let lower = key.to_ascii_lowercase();
-        if self.dms && matches!(lower.as_str(), "enter" | "return" | "escape" | "esc") {
-            if matches!(lower.as_str(), "enter" | "return") {
+        if self.dms
+            && matches!(
+                lower.as_str(),
+                "enter" | "return" | "\r" | "\n" | "escape" | "esc"
+            )
+        {
+            if self.dms_island && matches!(lower.as_str(), "enter" | "return" | "\r" | "\n") {
                 self.wait_for_launcher(true).await?;
             }
-            self.dms = false;
+            self.clear_dms_launcher();
         }
         let mask = keys::mask(mods)?;
+        if self.niri()
+            && mask & keys::SUPER_MASK != 0
+            && let Some(norm_key) = bindings::normalize_niri_key(key)
+            && let Some(action) = self.niri_bindings.get(&(mask, norm_key)).cloned()
+        {
+            return self.dispatch_niri_binding(&action).await;
+        }
         let super_chord = self.hyprland() && mask & keys::SUPER_MASK != 0;
         if let Some((code, shifted)) = keys::key(key) {
             // Hyprland matches physical shortcuts against its keymap. wtype
@@ -1174,8 +1261,10 @@ impl Linux {
         );
         // A layer-shell launcher can have keyboard focus over an unrelated XWayland window.
         if self.dms {
-            self.wait_for_launcher(false).await?;
-            return Ok(Some(HyprlandTarget::DmsLauncher));
+            if self.dms_island && self.wait_for_launcher(false).await? {
+                return Ok(Some(HyprlandTarget::DmsLauncher));
+            }
+            return Ok(None);
         }
         Ok(Some(HyprlandTarget::active().await?))
     }
@@ -1304,6 +1393,35 @@ impl Linux {
         if text.is_empty() {
             return Ok(());
         }
+        if self.niri() && self.dms && !self.dms_query_sent {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let submit = normalized.ends_with('\n');
+            let query = normalized.trim_end_matches('\n');
+            if !query.is_empty()
+                && query.len() <= 128
+                && !query.chars().any(char::is_control)
+                && executable("dms").is_some()
+            {
+                let queried = match run("dms", &["ipc", "call", "launcher", "openQuery", query])
+                    .await
+                {
+                    Ok(out) if dms_ipc_succeeded(&out) => true,
+                    _ => match run("dms", &["ipc", "call", "spotlight", "openQuery", query]).await {
+                        Ok(out) if dms_ipc_succeeded(&out) => true,
+                        _ => false,
+                    },
+                };
+                if queried {
+                    self.dms_query_sent = true;
+                    if submit {
+                        sleep(Duration::from_millis(120)).await;
+                        self.press_with_target("enter", &[], None).await?;
+                        self.clear_dms_launcher();
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let target = self.text_target().await?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         for chunk in text.split_inclusive(['\n', '\t']) {
@@ -1326,19 +1444,22 @@ impl Linux {
         Ok(())
     }
 
-    async fn wait_for_launcher(&self, require_match: bool) -> Result<()> {
+    async fn wait_for_launcher(&self, require_match: bool) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(1500);
         loop {
-            let status = launcher_status().await?;
+            let Some(status) = launcher_status().await? else {
+                sleep(Duration::from_millis(180)).await;
+                return Ok(false);
+            };
             if status.get("launcherInputFocused").is_none() {
                 // Older DMS versions don't report focus.
                 sleep(Duration::from_millis(180)).await;
-                return Ok(());
+                return Ok(false);
             }
             if status["launcherInputFocused"] == true
                 && (!require_match || status["launcherResultCount"].as_u64().unwrap_or(0) > 0)
             {
-                return Ok(());
+                return Ok(true);
             }
             ensure!(Instant::now() < deadline, "No focused launcher result");
             sleep(Duration::from_millis(50)).await;
@@ -1390,14 +1511,20 @@ impl Linux {
         if self.portal_scoped() {
             return self.press("super", &[]).await;
         }
-        if self.hyprland()
-            && executable("dms").is_some()
-            && run("dms", &["ipc", "call", "launcher", "open"])
-                .await
-                .is_ok()
-        {
-            self.dms = true;
-            return self.wait_for_launcher(false).await;
+        if (self.hyprland() || self.niri() || self.sway()) && executable("dms").is_some() {
+            let opened = match run("dms", &["ipc", "call", "launcher", "open"]).await {
+                Ok(out) if dms_ipc_succeeded(&out) => true,
+                _ => match run("dms", &["ipc", "call", "spotlight", "open"]).await {
+                    Ok(out) if dms_ipc_succeeded(&out) => true,
+                    _ => false,
+                },
+            };
+            if opened {
+                self.dms = true;
+                self.dms_query_sent = false;
+                self.dms_island = self.wait_for_launcher(false).await?;
+                return Ok(());
+            }
         }
         if !self.x11()
             && executable("noctalia").is_some()
@@ -1455,18 +1582,29 @@ impl Linux {
             return match name.to_ascii_lowercase().as_str() {
                 "spotlight" | "spotlight_window" => self.open_launcher().await,
                 "show_desktop" if self.hyprland() => {
+                    self.clear_dms_launcher();
                     self.dispatch(
                         "hl.dsp.workspace.toggle_special()",
                         &["togglespecialworkspace"],
                     )
                     .await
                 }
+                "show_desktop" if self.niri() => {
+                    self.clear_dms_launcher();
+                    run("niri", &["msg", "action", "toggle-overview"]).await?;
+                    Ok(())
+                }
                 "show_desktop" if self.umbriel() => {
+                    self.clear_dms_launcher();
                     run("umbriel", &["msg", "workspace-toggle-show-desktop"]).await?;
                     Ok(())
                 }
-                "show_desktop" if self.gnome() => self.press("d", &["super".into()]).await,
+                "show_desktop" if self.gnome() => {
+                    self.clear_dms_launcher();
+                    self.press("d", &["super".into()]).await
+                }
                 "show_desktop" if self.kde() => {
+                    self.clear_dms_launcher();
                     if dbus_call_bool("org.kde.KWin", "/KWin", "org.kde.KWin", "showDesktop", true)
                         .await
                         .is_ok()
@@ -1476,6 +1614,7 @@ impl Linux {
                     self.press("d", &["super".into()]).await
                 }
                 key @ ("space_left" | "space_right") if self.hyprland() => {
+                    self.clear_dms_launcher();
                     let target = if key == "space_left" { "e-1" } else { "e+1" };
                     self.dispatch(
                         &format!("hl.dsp.focus({{workspace=\"{target}\"}})"),
@@ -1484,6 +1623,7 @@ impl Linux {
                     .await
                 }
                 key @ ("space_left" | "space_right") if self.niri() => {
+                    self.clear_dms_launcher();
                     let action = if key == "space_left" {
                         "focus-workspace-up"
                     } else {
@@ -1493,6 +1633,7 @@ impl Linux {
                     Ok(())
                 }
                 key @ ("space_left" | "space_right") if self.umbriel() => {
+                    self.clear_dms_launcher();
                     let action = if key == "space_left" {
                         "workspace-previous"
                     } else {
@@ -1502,10 +1643,12 @@ impl Linux {
                     Ok(())
                 }
                 key @ ("space_left" | "space_right") if self.gnome() => {
+                    self.clear_dms_launcher();
                     let arrow = if key == "space_left" { "left" } else { "right" };
                     self.press(arrow, &["super".into(), "alt".into()]).await
                 }
                 key @ ("space_left" | "space_right") if self.kde() => {
+                    self.clear_dms_launcher();
                     let method = if key == "space_left" {
                         "previousDesktop"
                     } else {
@@ -1533,6 +1676,7 @@ impl Linux {
             self.ensure_portal_pointer()?;
         }
         keys::button(button)?;
+        self.clear_dms_launcher();
         if self.x11() {
             for key in ["from", "to"] {
                 if let Some(point) = cmd.get(key) {
@@ -1714,6 +1858,11 @@ impl Linux {
                 "; active_class={}; active_title={}",
                 win[class], win["title"]
             ));
+            if self.niri()
+                && let Some(workspace_id) = win.get("workspace_id").filter(|v| !v.is_null())
+            {
+                description.push_str(&format!("; workspace_id={workspace_id}"));
+            }
         }
         description
     }
@@ -1733,7 +1882,7 @@ impl Linux {
                 if self.portal_scoped() {
                     self.ensure_portal_pointer()?;
                 }
-                self.dms = false;
+                self.clear_dms_launcher();
                 if self.x11() || cmd.get("x").is_some() || cmd.get("y").is_some() {
                     self.move_to(self.pointer_target(cmd)?).await?;
                 } else {
@@ -1922,7 +2071,7 @@ impl Linux {
         if self.buttons.is_empty() {
             self.hyprland_input = HyprlandInput::Undecided;
         }
-        self.dms = false;
+        self.clear_dms_launcher();
         if let Some(enigo) = self.enigo.take() {
             let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
         }
@@ -2464,6 +2613,19 @@ mod display_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dms_ipc_succeeded_handles_standard_and_error_replies() {
+        assert!(dms_ipc_succeeded(""));
+        assert!(dms_ipc_succeeded("  \n"));
+        assert!(dms_ipc_succeeded("LAUNCHER_OPEN_SUCCESS\n"));
+        assert!(dms_ipc_succeeded("SPOTLIGHT_OPEN_SUCCESS"));
+        assert!(!dms_ipc_succeeded("Target not found.\n"));
+        assert!(!dms_ipc_succeeded("Failed to connect"));
+        assert!(!dms_ipc_succeeded("Error: ipc closed"));
+        assert!(!dms_ipc_succeeded("DMS is not running"));
+        assert!(!dms_ipc_succeeded("No running instance"));
+    }
 
     #[test]
     fn hyprctl_dispatch_succeeds_only_on_ok() {

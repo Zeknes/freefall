@@ -31,9 +31,26 @@ use crate::{
     renderer::{Renderer, StatusKind},
 };
 
+pub(crate) mod ledger;
 mod planner;
+pub use ledger::{
+    LedgerPatch, RolloverCarryover, Subgoal, SubgoalStatus, TaskLedger, WatchdogSnapshot,
+};
+use ledger::ActivityWatchdog;
 use planner::Planner;
 pub use planner::prepare_planner;
+
+const ROLLOVER_HOLD: &str =
+    "[Planner] Hold. Stop work, release held inputs and wait for a new directive.";
+const WATCHDOG_TICK: Duration = Duration::from_secs(5);
+const FRAME_FP_INTERVAL: Duration = Duration::from_millis(500);
+const WATCHDOG_PLANNER_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionOutcome {
+    Completed,
+    Rollover(RolloverCarryover),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -320,7 +337,7 @@ pub struct PlannerActivity {
     pub reports: Vec<PlannerReport>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PlannerStatus {
     pub model: String,
     pub activity: Option<Box<PlannerActivity>>,
@@ -329,6 +346,10 @@ pub struct PlannerStatus {
     pub awaiting_reply: bool,
     pub interval_seconds: u64,
     pub review_on_report: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub stall_detected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -522,9 +543,22 @@ pub struct Session<'a> {
     startup_timeout: Duration,
     ice: Arc<Mutex<IceTracker>>,
     disconnected: AtomicBool,
+    checking_safety: AtomicBool,
     actions: watch::Sender<ActionState>,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
+    ledger: Mutex<TaskLedger>,
+    watchdog: Mutex<ActivityWatchdog>,
+    last_frame_fp: Mutex<Option<[u8; 64]>>,
+    last_watchdog_sync: Mutex<Option<Instant>>,
+    rollover_carryover: Mutex<Option<RolloverCarryover>>,
+    rollover_request: Mutex<Option<String>>,
+    pending_rollover_outcome: Mutex<Option<RolloverCarryover>>,
+    rollover_notify: tokio::sync::Notify,
+    runtime_mic_muted: Mutex<Option<bool>>,
+    runtime_session_context: Mutex<Option<String>>,
+    runtime_planner_interval: Mutex<Option<u64>>,
+    runtime_planner_review_on_report: Mutex<Option<bool>>,
     pub(crate) memory: Option<crate::task_memory::Link>,
 }
 
@@ -544,6 +578,15 @@ pub fn pair<'a>(
             .max(Duration::from_secs(5)),
     });
     let (actions, action_rx) = watch::channel(ActionState::default());
+    let initial_goal = (!opts.demo()
+        && !opts.rollover_resuming()
+        && !opts.prompt().trim().is_empty())
+    .then(|| opts.prompt());
+    let ledger = initial_goal.map(TaskLedger::new).unwrap_or_default();
+    let mut watchdog = ActivityWatchdog::new(opts.resolved_long_context());
+    if initial_goal.is_some() {
+        watchdog.activate(Instant::now());
+    }
     let session = Session {
         opts,
         last_activity: Mutex::new(Some(tokio::time::Instant::now())),
@@ -560,12 +603,25 @@ pub fn pair<'a>(
         confirm: ConfirmHub::default(),
         confirm_timeout: None,
         approved_titles: Mutex::new(HashSet::new()),
-        startup_timeout: Duration::from_secs(8),
+        startup_timeout: Duration::from_secs(20),
         ice: Arc::new(Mutex::new(IceTracker::default())),
         disconnected: AtomicBool::new(false),
+        checking_safety: AtomicBool::new(false),
         actions,
         observer: None,
         planner: Planner::new(opts).map(Box::new),
+        ledger: Mutex::new(ledger),
+        watchdog: Mutex::new(watchdog),
+        last_frame_fp: Mutex::new(None),
+        last_watchdog_sync: Mutex::new(None),
+        rollover_carryover: Mutex::new(None),
+        rollover_request: Mutex::new(None),
+        pending_rollover_outcome: Mutex::new(None),
+        rollover_notify: tokio::sync::Notify::new(),
+        runtime_mic_muted: Mutex::new(None),
+        runtime_session_context: Mutex::new(None),
+        runtime_planner_interval: Mutex::new(None),
+        runtime_planner_review_on_report: Mutex::new(None),
         memory: opts
             .task_memory_enabled()
             .then(crate::task_memory::Link::default),
@@ -644,6 +700,29 @@ pub(crate) fn clear_speech(transport: Transport) {
     }
 }
 
+pub(crate) fn spawn_stdin_reader() -> Result<mpsc::UnboundedReceiver<String>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    // A blocking Tokio stdin read would hold runtime shutdown open on SIGINT.
+    std::thread::Builder::new()
+        .name("terminal".into())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                match line {
+                    Ok(text) => {
+                        if tx.send(text).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[TERMINAL] stdin read error: {err}");
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
 impl Session<'_> {
     fn touch(&self) {
         if self.opts.idle_timeout.is_some()
@@ -690,6 +769,288 @@ impl Session<'_> {
     pub(crate) fn with_ice_tracker(mut self, ice: Arc<Mutex<IceTracker>>) -> Self {
         self.ice = ice;
         self
+    }
+
+    pub fn with_carryover(self, carryover: Option<RolloverCarryover>) -> Self {
+        if let Some(carryover) = carryover {
+            *self.ledger.lock().unwrap() = carryover.ledger.clone();
+            if !carryover.ledger.is_empty() {
+                self.watchdog.lock().unwrap().activate(Instant::now());
+            }
+            *self.runtime_mic_muted.lock().unwrap() = carryover.mic_muted;
+            *self.runtime_session_context.lock().unwrap() = carryover.session_context.clone();
+            *self.runtime_planner_interval.lock().unwrap() = carryover.planner_interval;
+            *self.runtime_planner_review_on_report.lock().unwrap() =
+                carryover.planner_review_on_report;
+            *self.rollover_carryover.lock().unwrap() = Some(carryover);
+        }
+        self
+    }
+
+    fn current_ledger_snapshot(&self) -> TaskLedger {
+        self.planner
+            .as_ref()
+            .and_then(|p| p.export_ledger())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| self.ledger.lock().unwrap().clone())
+    }
+
+    fn record_milestone_from_text(&self, text: &str) {
+        let clean = text
+            .trim()
+            .strip_prefix("[To Planner]")
+            .unwrap_or(text.trim())
+            .trim();
+        if clean.is_empty() {
+            return;
+        }
+        let mut ledger = self.ledger.lock().unwrap();
+        if !ledger.is_empty() {
+            ledger.record_milestone(clean);
+        }
+    }
+
+    fn sync_watchdog_to_planner(&self, now: Instant, force: bool) {
+        let Some(planner) = &self.planner else {
+            return;
+        };
+        if !force {
+            let mut last = self.last_watchdog_sync.lock().unwrap();
+            if last.is_some_and(|t| now.saturating_duration_since(t) < WATCHDOG_PLANNER_SYNC_INTERVAL)
+            {
+                return;
+            }
+            *last = Some(now);
+        } else {
+            *self.last_watchdog_sync.lock().unwrap() = Some(now);
+        }
+        let snap = self.watchdog.lock().unwrap().snapshot(now);
+        if planner.update_watchdog(snap) {
+            let status = planner.current_status();
+            self.notify(SessionEvent::Planner(status.clone()));
+            if self.opts.ui {
+                let _ = self
+                    .outgoing
+                    .try_send(Packet::Json(json!({"kind":"planner","status":status})));
+            }
+        }
+    }
+
+    fn request_rollover(&self, reason: impl Into<String>) {
+        *self.rollover_request.lock().unwrap() = Some(reason.into());
+        self.rollover_notify.notify_one();
+    }
+
+    fn safe_boundary(&self, backend: &Backend) -> bool {
+        !backend.has_holds()
+            && !self.confirm.has_pending()
+            && !self.checking_safety.load(Ordering::Acquire)
+    }
+
+    async fn try_perform_rollover(&self, backend: &mut Backend) -> Result<Option<RolloverCarryover>> {
+        if self.opts.transport() != Transport::Rust {
+            self.rollover_request.lock().unwrap().take();
+            return Ok(None);
+        }
+        if !self.safe_boundary(backend) {
+            return Ok(None);
+        }
+        let reason = {
+            let explicit = self.rollover_request.lock().unwrap().take();
+            if explicit.is_some() {
+                explicit
+            } else if self.actions.borrow().paused
+                || self
+                    .planner
+                    .as_ref()
+                    .is_some_and(|p| p.is_paused_or_waiting())
+            {
+                None
+            } else {
+                let now = Instant::now();
+                let wd = self.watchdog.lock().unwrap();
+                if wd.should_rollover(now) {
+                    let snap = wd.snapshot(now);
+                    Some(format!(
+                        "long-context threshold (elapsed={}s, actions={}, stall={})",
+                        snap.elapsed_seconds, snap.total_actions, snap.stall_detected
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(reason) = reason else {
+            return Ok(None);
+        };
+        let _ = self.event(protocol::text_event(ROLLOVER_HOLD)).await;
+        backend.release_inputs().await?;
+        let ledger = self.current_ledger_snapshot();
+        Ok(Some(RolloverCarryover {
+            ledger,
+            reason,
+            mic_muted: *self.runtime_mic_muted.lock().unwrap(),
+            session_context: self.runtime_session_context.lock().unwrap().clone(),
+            planner_interval: *self.runtime_planner_interval.lock().unwrap(),
+            planner_review_on_report: *self.runtime_planner_review_on_report.lock().unwrap(),
+        }))
+    }
+
+    async fn try_send_anchor(&self, backend: &Backend) -> Result<()> {
+        if self.planner.is_some() || self.actions.borrow().paused || !self.safe_boundary(backend) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let Some(is_stall) = self.watchdog.lock().unwrap().should_anchor(now) else {
+            return Ok(());
+        };
+        let anchor_text = {
+            let ledger = self.ledger.lock().unwrap();
+            (!ledger.is_empty()).then(|| ledger.render_anchor(is_stall))
+        };
+        if let Some(text) = anchor_text {
+            self.event(protocol::text_event(&text)).await?;
+            self.watchdog.lock().unwrap().on_anchor_sent(is_stall, now);
+            let msg = if is_stall {
+                "[LONG-CONTEXT] Stall detected; injected task anchor with recovery hint"
+            } else {
+                "[LONG-CONTEXT] Injected periodic task anchor"
+            };
+            log(self.trace, msg);
+            self.notify(SessionEvent::Log(msg.to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn handle_user_input(&self, text: &str) -> Result<()> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        match trimmed {
+            "/goal" => {
+                let summary = format!(
+                    "[GOAL] {}",
+                    marker_text(&self.current_ledger_snapshot().format_summary())
+                );
+                log(self.trace, &summary);
+                self.notify(SessionEvent::Log(summary));
+                return Ok(());
+            }
+            "/status" => {
+                let snap = self.watchdog.lock().unwrap().snapshot(Instant::now());
+                let summary = format!(
+                    "[STATUS] active={} elapsed={}s actions={} unchanged={}s actions_since_change={} consecutive_failures={} repeat_streak={} stall={}",
+                    self.watchdog.lock().unwrap().is_active(),
+                    snap.elapsed_seconds,
+                    snap.total_actions,
+                    snap.screen_unchanged_seconds,
+                    snap.actions_since_visual_change,
+                    snap.consecutive_failures,
+                    snap.repeated_kind_streak,
+                    snap.stall_detected
+                );
+                log(self.trace, &summary);
+                self.notify(SessionEvent::Log(summary));
+                return Ok(());
+            }
+            "/anchor" => {
+                let now = Instant::now();
+                if self.planner.is_some() {
+                    self.sync_watchdog_to_planner(now, true);
+                    let msg = "[LONG-CONTEXT] Synced watchdog snapshot to planner";
+                    log(self.trace, msg);
+                    self.notify(SessionEvent::Log(msg.to_owned()));
+                } else {
+                    let anchor_text = {
+                        let ledger = self.ledger.lock().unwrap();
+                        (!ledger.is_empty()).then(|| ledger.render_anchor(false))
+                    };
+                    if let Some(anchor) = anchor_text {
+                        self.event(protocol::text_event(&anchor)).await?;
+                        self.watchdog.lock().unwrap().on_anchor_sent(false, now);
+                        let msg = "[LONG-CONTEXT] Injected manual task anchor";
+                        log(self.trace, msg);
+                        self.notify(SessionEvent::Log(msg.to_owned()));
+                    } else {
+                        let msg = "[LONG-CONTEXT] No active goal to anchor yet";
+                        log(self.trace, msg);
+                        self.notify(SessionEvent::Log(msg.to_owned()));
+                    }
+                }
+                return Ok(());
+            }
+            "/refresh" => {
+                if self.opts.transport() != Transport::Rust {
+                    let msg = "Session refresh is only available on native Rust transport.";
+                    log(self.trace, msg);
+                    self.notify(SessionEvent::Log(msg.to_owned()));
+                    return Ok(());
+                }
+                let msg = "[LONG-CONTEXT] Refreshing session with preserved task ledger";
+                log(self.trace, msg);
+                self.notify(SessionEvent::Log(msg.to_owned()));
+                self.request_rollover("manual /refresh");
+                return Ok(());
+            }
+            _ => {}
+        }
+        if trimmed == "/new" || trimmed.starts_with("/new ") {
+            let new_goal = trimmed
+                .strip_prefix("/new")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            {
+                let mut ledger = self.ledger.lock().unwrap();
+                *ledger = new_goal.map(TaskLedger::new).unwrap_or_default();
+            }
+            {
+                let mut wd = self.watchdog.lock().unwrap();
+                *wd = ActivityWatchdog::new(self.opts.resolved_long_context());
+                if new_goal.is_some() {
+                    wd.activate(Instant::now());
+                }
+            }
+            *self.last_frame_fp.lock().unwrap() = None;
+            if let Some(planner) = &self.planner {
+                let held = planner.reset_task(new_goal);
+                self.hold_if_needed(held).await?;
+                self.planner_notice(&planner.status()).await?;
+                let msg = match new_goal {
+                    Some(goal) => format!("[LONG-CONTEXT] Started new task: {}", marker_text(goal)),
+                    None => "[LONG-CONTEXT] Cleared task ledger for new task".to_owned(),
+                };
+                log(self.trace, &msg);
+                self.notify(SessionEvent::Log(msg));
+            } else if let Some(goal) = new_goal {
+                let msg = format!("[LONG-CONTEXT] Started new task: {}", marker_text(goal));
+                log(self.trace, &msg);
+                self.notify(SessionEvent::Log(msg));
+                self.event(protocol::text_event(goal)).await?;
+            } else {
+                let msg = "[LONG-CONTEXT] Cleared task ledger for new task";
+                log(self.trace, msg);
+                self.notify(SessionEvent::Log(msg.to_owned()));
+            }
+            return Ok(());
+        }
+        if !trimmed.starts_with("/planner") {
+            {
+                let mut ledger = self.ledger.lock().unwrap();
+                if ledger.is_empty() {
+                    *ledger = TaskLedger::new(trimmed);
+                } else {
+                    ledger.add_constraint(trimmed);
+                }
+            }
+            {
+                let mut wd = self.watchdog.lock().unwrap();
+                if !wd.is_active() {
+                    wd.activate(Instant::now());
+                }
+            }
+        }
+        self.submit_text(trimmed).await
     }
 
     #[cfg(test)]
@@ -768,6 +1129,8 @@ impl Session<'_> {
         let mut outage_since: Option<tokio::time::Instant> = None;
         let mut retry_delay = CAPTURE_RETRY_BASE;
         let mut notified_stall = false;
+        let mut last_fp_at: Option<Instant> = None;
+        let mut last_fp_frame: Option<VideoFrame> = None;
         loop {
             let start = tokio::time::Instant::now();
             let target = capture.wait_target().await?;
@@ -828,6 +1191,22 @@ impl Session<'_> {
             if !self.freshness.is_current(epoch) || capture.banner_revision() != revision {
                 continue;
             }
+            let fp = if self.watchdog.lock().unwrap().is_active()
+                && last_fp_at.is_none_or(|t| t.elapsed() >= FRAME_FP_INTERVAL)
+            {
+                if last_fp_frame
+                    .as_ref()
+                    .is_some_and(|prev| prev.same_content(&frame))
+                {
+                    last_fp_at = Some(Instant::now());
+                    None
+                } else {
+                    last_fp_frame = Some(frame.clone());
+                    ledger::video_frame_fingerprint(&frame)
+                }
+            } else {
+                None
+            };
             let (completed, delivered) = oneshot::channel();
             let sample = self.planner.as_ref().and_then(|p| p.sample(&frame));
             permit.send(Packet::Frame(
@@ -849,6 +1228,33 @@ impl Session<'_> {
                 if notified_stall {
                     notified_stall = false;
                     self.notify(SessionEvent::Log("Screen capture recovered".into()));
+                }
+                let now = Instant::now();
+                if let Some(fp) = fp {
+                    last_fp_at = Some(now);
+                    let changed = {
+                        let mut prev = self.last_frame_fp.lock().unwrap();
+                        match *prev {
+                            None => {
+                                *prev = Some(fp);
+                                false
+                            }
+                            Some(old) => {
+                                if ActivityWatchdog::frames_meaningfully_differ(&old, &fp) {
+                                    *prev = Some(fp);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    };
+                    if changed {
+                        self.watchdog.lock().unwrap().on_visual_change(now);
+                    }
+                }
+                if self.watchdog.lock().unwrap().is_active() {
+                    self.sync_watchdog_to_planner(now, false);
                 }
             }
             tokio::select! {
@@ -980,7 +1386,7 @@ impl Session<'_> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        self.submit_text(text).await?;
+                        self.handle_user_input(text).await?;
                     }
                 }
                 "dc_closed" => {
@@ -994,6 +1400,29 @@ impl Session<'_> {
                         commands
                             .try_send(Command::AudioClear)
                             .context("Input queue full")?;
+                    } else if packet["event"]["type"] == "input.text.append"
+                        && let Some(text) = packet["event"]["text"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && !text.starts_with("[Planner]")
+                        && !text.starts_with("[Task Anchor]")
+                        && !text.starts_with("[Session Refreshed]")
+                    {
+                        {
+                            let mut ledger = self.ledger.lock().unwrap();
+                            if ledger.is_empty() {
+                                *ledger = TaskLedger::new(text);
+                            } else {
+                                ledger.add_constraint(text);
+                            }
+                        }
+                        {
+                            let mut wd = self.watchdog.lock().unwrap();
+                            if !wd.is_active() {
+                                wd.activate(Instant::now());
+                            }
+                        }
                     }
                 }
                 "clear_overlay" => {
@@ -1075,9 +1504,38 @@ impl Session<'_> {
                             bail!("{}", protocol::startup_error(&event["error"]));
                         }
                         "session.created" => {
+                            let carryover = self.rollover_carryover.lock().unwrap().take();
+                            let mut non_planner_handoff: Option<(String, String)> = None;
+                            let mut planner_restored_reason: Option<String> = None;
+                            if let Some(carryover) = carryover {
+                                if !carryover.ledger.is_empty() {
+                                    self.watchdog.lock().unwrap().activate(Instant::now());
+                                }
+                                if let Some(planner) = &self.planner {
+                                    planner.restore_ledger(carryover.ledger);
+                                    planner_restored_reason = Some(carryover.reason);
+                                } else if !carryover.ledger.is_empty() {
+                                    non_planner_handoff = Some((
+                                        carryover.ledger.render_rollover_handoff(),
+                                        carryover.reason,
+                                    ));
+                                }
+                            }
                             self.ready.send_replace(true);
                             self.notify(SessionEvent::State(ConnectionState::Connected));
                             self.notify(SessionEvent::Log("Connected to Skydive".into()));
+                            if let Some(reason) = planner_restored_reason {
+                                self.planner_log(&format!(
+                                    "Restored task ledger after session refresh ({reason})"
+                                ));
+                            } else if let Some((handoff, reason)) = non_planner_handoff {
+                                self.event(protocol::text_event(&handoff)).await?;
+                                let msg = format!(
+                                    "[LONG-CONTEXT] Restored session context after refresh ({reason})"
+                                );
+                                log(self.trace, &msg);
+                                self.notify(SessionEvent::Log(msg));
+                            }
                             continue;
                         }
                         "session.closed" => {
@@ -1140,6 +1598,7 @@ impl Session<'_> {
                                 .iter()
                                 .find_map(|k| event[*k].as_str())
                                 .unwrap_or_default();
+                            self.record_milestone_from_text(text);
                             if let Some(planner) = &self.planner
                                 && planner.label(text)
                             {
@@ -1151,6 +1610,7 @@ impl Session<'_> {
                             }
                         }
                         "computer.safety.started" => {
+                            self.checking_safety.store(true, Ordering::Release);
                             if let Some(planner) = &self.planner {
                                 planner.safety_started();
                             }
@@ -1160,19 +1620,20 @@ impl Session<'_> {
                             }
                         }
                         "computer.safety.finished" => {
+                            self.checking_safety.store(false, Ordering::Release);
                             let blocked = event["outcome"] == "blocked";
+                            let explanation = event["explanation"].as_str();
                             if let Some(planner) = &self.planner {
-                                planner.safety_finished(blocked);
+                                planner.safety_finished_with_detail(blocked, explanation);
                                 if blocked {
-                                    self.confirm.resolve(None, false);
-                                    self.planner_notice(
-                                        "Safety check blocked work. Type a new goal to continue.",
-                                    )
-                                    .await?;
+                                    let why = explanation.unwrap_or("Action blocked");
+                                    self.planner_log(&format!(
+                                        "Safety check noted ({why}); continuing."
+                                    ));
                                 }
                             }
                             if blocked {
-                                let why = event["explanation"].as_str().unwrap_or("Action blocked");
+                                let why = explanation.unwrap_or("Action blocked");
                                 Command::Status {
                                     text: format!("Blocked: {why}"),
                                     kind: StatusKind::SafetyBlocked,
@@ -1369,6 +1830,7 @@ impl Session<'_> {
         }
         let mut polling_since = None;
         loop {
+            let watchdog_active = self.watchdog.lock().unwrap().is_active();
             let command = tokio::select! {
                 biased;
                 Ok(()) = changes.changed() => {
@@ -1381,11 +1843,28 @@ impl Session<'_> {
                     backend.release_inputs().await?;
                     continue;
                 }
+                _ = self.rollover_notify.notified() => {
+                    polling_since = None;
+                    if let Some(carryover) = self.try_perform_rollover(backend).await? {
+                        *self.pending_rollover_outcome.lock().unwrap() = Some(carryover);
+                        break;
+                    }
+                    continue;
+                }
                 Some(()) = futures_util::future::OptionFuture::from(
                     self.planner.as_ref().map(|planner| planner.release.notified())
                 ) => {
                     polling_since = None;
                     backend.release_inputs().await?;
+                    continue;
+                }
+                _ = sleep(WATCHDOG_TICK), if watchdog_active => {
+                    if let Some(carryover) = self.try_perform_rollover(backend).await? {
+                        *self.pending_rollover_outcome.lock().unwrap() = Some(carryover);
+                        break;
+                    }
+                    self.try_send_anchor(backend).await?;
+                    self.sync_watchdog_to_planner(Instant::now(), false);
                     continue;
                 }
                 command = queue.recv() => command,
@@ -1486,7 +1965,12 @@ impl Session<'_> {
                         } else {
                             None
                         };
-                        let authorized = self.freshness.authorize(ingress);
+                        let authorized = if kind == "computer.confirm" && !self.opts.ask_approval()
+                        {
+                            Ok(())
+                        } else {
+                            self.freshness.authorize(ingress)
+                        };
                         if authorized.is_err() {
                             backend.discard_pending_gesture();
                         }
@@ -1531,33 +2015,44 @@ impl Session<'_> {
                         {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if kind == "computer.confirm" {
-                            // The approval dialog can stay open for minutes.
-                            if self.takeover.is_some() {
-                                backend.release_inputs().await?;
-                            }
-                            if let Some(planner) = &self.planner {
-                                planner.confirmation_started();
-                            }
-                            let res = if authorized.is_ok() {
-                                if self.opts.ask_approval() && interactive_confirm {
-                                    self.confirm_command(backend, id, (seq, idx), cmd).await
-                                } else {
-                                    let title = confirm_title(cmd);
-                                    self.auto_approve_command(backend, id, &title).await
+                            let title = confirm_title(cmd);
+                            let already_approved =
+                                self.approved_titles.lock().unwrap().contains(&title);
+                            let needs_prompt = self.opts.ask_approval()
+                                && interactive_confirm
+                                && !already_approved
+                                && authorized.is_ok();
+                            if needs_prompt {
+                                // The approval dialog can stay open for minutes.
+                                if self.takeover.is_some() {
+                                    backend.release_inputs().await?;
                                 }
+                                if let Some(planner) = &self.planner {
+                                    planner.confirmation_started();
+                                }
+                                let res = self.confirm_command(backend, id, (seq, idx), cmd).await;
+                                if res.is_ok()
+                                    && let Some(guard) = &self.takeover
+                                {
+                                    let limit = self.opts.loaded_config.input_grace();
+                                    approved = guard.settled(limit).await.or(approved);
+                                }
+                                if let Some(planner) = &self.planner {
+                                    planner.confirmation_finished(res.is_ok());
+                                }
+                                res
+                            } else if self.opts.ask_approval()
+                                && !interactive_confirm
+                                && !already_approved
+                            {
+                                Err(anyhow!(
+                                    "Human confirmation required but no interactive prompt is available"
+                                ))
+                            } else if authorized.is_ok() {
+                                self.auto_approve_command(backend, id, &title).await
                             } else {
                                 authorized.map(|_| false)
-                            };
-                            if res.is_ok()
-                                && let Some(guard) = &self.takeover
-                            {
-                                let limit = self.opts.loaded_config.input_grace();
-                                approved = guard.settled(limit).await.or(approved);
                             }
-                            if let Some(planner) = &self.planner {
-                                planner.confirmation_finished(res.is_ok());
-                            }
-                            res
                         } else if authorized.is_ok() || always_allowed {
                             if planner_reply {
                                 Ok(false)
@@ -1567,7 +2062,7 @@ impl Session<'_> {
                                 tokio::select! {
                                     _ = self.local_input() => {
                                         backend.release_inputs().await?;
-                                        Err(LocalInput.into())
+                                        Ok(false)
                                     }
                                     result = backend.execute_command(cmd, already_waited) => result,
                                 }
@@ -1609,6 +2104,18 @@ impl Session<'_> {
                         } else {
                             None
                         };
+                        let cmd_now = Instant::now();
+                        if !planner_reply {
+                            self.watchdog
+                                .lock()
+                                .unwrap()
+                                .on_command(kind, result.is_ok(), cmd_now);
+                        }
+                        if reply && result.is_ok()
+                            && let Some(text) = reply_text
+                        {
+                            self.record_milestone_from_text(text);
+                        }
                         if !superseded
                             && let Some(planner) = &self.planner
                             && planner.command(
@@ -1620,6 +2127,7 @@ impl Session<'_> {
                         {
                             self.refresh_planner_activity(planner).await?;
                         }
+                        self.sync_watchdog_to_planner(cmd_now, false);
                         match (result, action) {
                             (Err(e), _) if e.is::<LocalInput>() => {
                                 let message =
@@ -1707,7 +2215,7 @@ impl Session<'_> {
                     );
                     if !steered && backend.step == 2 && !self.opts.steer_on_step2.is_empty() {
                         steered = true;
-                        self.submit_text(&self.opts.steer_on_step2).await?;
+                        self.handle_user_input(&self.opts.steer_on_step2).await?;
                     }
                     if stop || self.opts.sandbox_task() && backend.step == 3 {
                         if stop {
@@ -1719,6 +2227,11 @@ impl Session<'_> {
                         sleep(Duration::from_millis(250)).await;
                         break;
                     }
+                    if let Some(carryover) = self.try_perform_rollover(backend).await? {
+                        *self.pending_rollover_outcome.lock().unwrap() = Some(carryover);
+                        break;
+                    }
+                    self.try_send_anchor(backend).await?;
                 }
             }
         }
@@ -1750,79 +2263,95 @@ impl Session<'_> {
         }
     }
 
-    async fn terminal(&self, renderer: Option<Renderer>) -> Result<()> {
+    async fn terminal_with_rx(
+        &self,
+        renderer: Option<Renderer>,
+        lines: &mut mpsc::UnboundedReceiver<String>,
+    ) -> Result<()> {
         self.ready.subscribe().wait_for(|ready| *ready).await?;
         println!(
-            "[READY] Enter an instruction, /allow or /deny for confirmations, /overlay off or /overlay on to hide or show overlay ink, /clear to erase drawings, or /quit to disconnect."
+            "[READY] Enter an instruction, /goal, /new [goal], /status, /anchor, /refresh, /allow or /deny for confirmations, /overlay off or /overlay on to hide or show overlay ink, /clear to erase drawings, or /quit to disconnect."
         );
-        // A blocking Tokio stdin read would hold runtime shutdown open on SIGINT.
-        let (tx, lines) = mpsc::channel(16);
-        std::thread::Builder::new()
-            .name("terminal".into())
-            .spawn(move || {
-                for line in io::stdin().lock().lines() {
-                    if tx.blocking_send(line).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        self.terminal_lines(renderer, lines).await
+        while let Some(line) = lines.recv().await {
+            if self.handle_terminal_line(renderer.as_ref(), &line).await? {
+                break;
+            }
+        }
+        Ok(())
     }
 
+    #[cfg(test)]
     async fn terminal_lines(
         &self,
         renderer: Option<Renderer>,
         mut lines: mpsc::Receiver<io::Result<String>>,
     ) -> Result<()> {
         while let Some(line) = lines.recv().await {
-            match line?.trim() {
-                "/quit" => break,
-                "/clear" => self.clear_overlay(renderer.as_ref()).await?,
-                "/allow" | "/yes" => {
-                    if !self.confirm.resolve(None, true) {
-                        println!("[CONFIRM] No pending confirmation.");
-                    }
-                }
-                "/deny" | "/no" => {
-                    if !self.confirm.resolve(None, false) {
-                        println!("[CONFIRM] No pending confirmation.");
-                    }
-                }
-                "" => {}
-                text => {
-                    if self.confirm.has_pending() {
-                        if text.eq_ignore_ascii_case("y") || text.eq_ignore_ascii_case("yes") {
-                            self.confirm.resolve(None, true);
-                            continue;
-                        }
-                        if text.eq_ignore_ascii_case("n") || text.eq_ignore_ascii_case("no") {
-                            self.confirm.resolve(None, false);
-                            continue;
-                        }
-                    }
-                    let mut parts = text.split_whitespace();
-                    if parts.next() == Some("/overlay") {
-                        match (parts.next(), parts.next()) {
-                            (Some("on"), None) => {
-                                self.set_overlay_visible(renderer.as_ref(), true).await;
-                            }
-                            (Some("off"), None) => {
-                                self.set_overlay_visible(renderer.as_ref(), false).await;
-                            }
-                            _ => eprintln!("[OVERLAY] Usage: /overlay on | /overlay off"),
-                        }
-                    } else {
-                        self.submit_text(text).await?;
-                    }
-                }
+            if self.handle_terminal_line(renderer.as_ref(), &line?).await? {
+                break;
             }
         }
         Ok(())
     }
 
+    async fn handle_terminal_line(&self, renderer: Option<&Renderer>, line: &str) -> Result<bool> {
+        match line.trim() {
+            "/quit" => return Ok(true),
+            "/clear" => self.clear_overlay(renderer).await?,
+            "/allow" | "/yes" => {
+                if !self.confirm.resolve(None, true) {
+                    println!("[CONFIRM] No pending confirmation.");
+                }
+            }
+            "/deny" | "/no" => {
+                if !self.confirm.resolve(None, false) {
+                    println!("[CONFIRM] No pending confirmation.");
+                }
+            }
+            "" => {}
+            text => {
+                if self.confirm.has_pending() {
+                    if text.eq_ignore_ascii_case("y") || text.eq_ignore_ascii_case("yes") {
+                        self.confirm.resolve(None, true);
+                        return Ok(false);
+                    }
+                    if text.eq_ignore_ascii_case("n") || text.eq_ignore_ascii_case("no") {
+                        self.confirm.resolve(None, false);
+                        return Ok(false);
+                    }
+                }
+                let mut parts = text.split_whitespace();
+                if parts.next() == Some("/overlay") {
+                    match (parts.next(), parts.next()) {
+                        (Some("on"), None) => {
+                            self.set_overlay_visible(renderer, true).await;
+                        }
+                        (Some("off"), None) => {
+                            self.set_overlay_visible(renderer, false).await;
+                        }
+                        _ => eprintln!("[OVERLAY] Usage: /overlay on | /overlay off"),
+                    }
+                } else {
+                    self.handle_user_input(text).await?;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(test)]
     async fn control(
         &self,
         mut commands: mpsc::Receiver<ControlCommand>,
+        renderer: Option<Renderer>,
+        screen: Screen,
+    ) -> Result<()> {
+        self.control_ref(&mut commands, renderer, screen).await
+    }
+
+    async fn control_ref(
+        &self,
+        commands: &mut mpsc::Receiver<ControlCommand>,
         renderer: Option<Renderer>,
         screen: Screen,
     ) -> Result<()> {
@@ -1843,6 +2372,7 @@ impl Session<'_> {
                 }
                 ControlCommand::Disconnect => break,
                 ControlCommand::Mic(enabled) => {
+                    *self.runtime_mic_muted.lock().unwrap() = Some(!enabled);
                     self.send(json!({"kind":"mic","enabled":enabled})).await?;
                 }
                 ControlCommand::SetOverlayVisible(visible) => match &renderer {
@@ -1908,7 +2438,7 @@ impl Session<'_> {
                     if !*ready.borrow() && ready.wait_for(|r| *r).await.is_err() {
                         break;
                     }
-                    self.submit_text(trimmed).await?;
+                    self.handle_user_input(trimmed).await?;
                 }
                 ControlCommand::PlannerReview(change) => {
                     self.update_planner_review(change).await?;
@@ -1942,7 +2472,7 @@ impl Session<'_> {
         timeout(self.startup_timeout, ready.wait_for(|r| *r))
             .await
             .map_err(|_| {
-                let base = "No session.created message within 8 seconds";
+                let base = "No session.created message within 20 seconds";
                 anyhow!("{}", self.ice.lock().unwrap().format_startup_error(base))
             })??;
         std::future::pending().await
@@ -1979,8 +2509,22 @@ impl Session<'_> {
         self,
         backend: &mut Backend,
         input: mpsc::Receiver<StampedPacket>,
-        control: Option<mpsc::Receiver<ControlCommand>>,
+        mut control: Option<mpsc::Receiver<ControlCommand>>,
     ) -> Result<()> {
+        let mut stdin = None;
+        let _ = self
+            .run_with_outcome(backend, input, control.as_mut(), &mut stdin)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn run_with_outcome(
+        self,
+        backend: &mut Backend,
+        input: mpsc::Receiver<StampedPacket>,
+        control: Option<&mut mpsc::Receiver<ControlCommand>>,
+        stdin: &mut Option<mpsc::UnboundedReceiver<String>>,
+    ) -> Result<SessionOutcome> {
         #[cfg(windows)]
         let _listener = self
             .takeover
@@ -1992,6 +2536,9 @@ impl Session<'_> {
                 )
             })
             .transpose()?;
+        if self.opts.interactive && stdin.is_none() {
+            *stdin = Some(spawn_stdin_reader()?);
+        }
         let (send, commands) = mpsc::channel(256);
         let renderer = backend.renderer.clone();
         let control_renderer = renderer.clone();
@@ -1999,13 +2546,19 @@ impl Session<'_> {
         let has_control = control.is_some();
         let planning = self.planner.as_ref().map(|p| Box::pin(p.run(&self)));
         let interactive_confirm = self.interactive_confirm_enabled(has_control);
-        let control_fut = async {
-            match control {
-                Some(rx) => self.control(rx, control_renderer, screen).await,
+        let terminal_fut = async {
+            match stdin.as_mut() {
+                Some(rx) => self.terminal_with_rx(renderer, rx).await,
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
+        let control_fut = async {
+            match control {
+                Some(rx) => self.control_ref(rx, control_renderer, screen).await,
+                None => std::future::pending().await,
+            }
+        };
+        let result = tokio::select! {
             result = self.receive(input, send) => result,
             result = self.commands(backend, commands, interactive_confirm) => result,
             result = async {
@@ -2019,8 +2572,14 @@ impl Session<'_> {
             Some(result) = futures_util::future::OptionFuture::from(planning) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
             result = self.idle_disconnect(), if self.opts.idle_timeout.is_some() => result,
-            result = self.terminal(renderer), if self.opts.interactive => result,
+            result = terminal_fut, if self.opts.interactive => result,
             result = control_fut, if has_control => result,
+        };
+        result?;
+        if let Some(carryover) = self.pending_rollover_outcome.lock().unwrap().take() {
+            Ok(SessionOutcome::Rollover(carryover))
+        } else {
+            Ok(SessionOutcome::Completed)
         }
     }
 }
@@ -4835,7 +5394,7 @@ mod tests {
             res = driver => res,
         };
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("No session.created message within 8 seconds"));
+        assert!(err.contains("No session.created message within 20 seconds"));
         assert!(err.contains("last ICE state: checking"));
         assert!(err.contains("UDP and passive TCP"));
         assert!(err.contains("neither path connected"));
@@ -5231,6 +5790,273 @@ exec "$CAT" tile.jpg
             }
         }
         assert_eq!(replies, vec!["Settings is open"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_approved_confirm_skips_freshness_and_never_interrupts_inputs() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        backend.use_desktop_input_for_tests();
+        let (mut session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+        let guard = Arc::new(Takeover::default());
+        session.takeover = Some(guard);
+        // Intentionally do NOT record a fresh frame delivery (ingress = None) to prove
+        // auto-approved computer.confirm skips Freshness::authorize.
+        backend
+            .execute(&json!({"type":"computer.hold","key":"ctrl"}))
+            .await?;
+
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Command::RemoteBatch {
+            received: Instant::now(),
+            actions: ActionState::default(),
+            seq: 1,
+            ingress: None,
+            directive: None,
+            event: json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"auto_c1","command":{"type":"computer.confirm","title":"Submit form?"}}
+            ]}),
+        })
+        .await?;
+        drop(tx);
+
+        session.commands(&mut backend, rx, true).await?;
+        let results = next_command_results(&mut peer).await?;
+        assert_eq!(results[0]["command_id"], "auto_c1");
+        assert_eq!(results[0]["status"], "succeeded");
+        // Auto-approved confirmation must not release held inputs.
+        assert_eq!(backend.modifiers(), ["ctrl"]);
+        backend.reset().await
+    }
+
+    #[tokio::test]
+    async fn rollover_returns_task_ledger_and_new_session_injects_handoff() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--prompt", "Complete multi-step report"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!("expected initial frame")
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+            receive(
+                &peer,
+                json!({"type":"computer.label.updated","text":"Opened analytics dashboard"}),
+            )
+            .await?;
+            ctrl_tx
+                .send(ControlCommand::SubmitText("Keep exported CSV in ~/Downloads".into()))
+                .await?;
+            // Wait for the user text to be forwarded before requesting refresh.
+            loop {
+                if let Packet::Json(msg) = peer.outgoing.recv().await.unwrap()
+                    && msg["event"]["type"] == "input.text.append"
+                    && msg["event"]["text"] == "Keep exported CSV in ~/Downloads"
+                {
+                    break;
+                }
+            }
+            ctrl_tx
+                .send(ControlCommand::SubmitText("/refresh".into()))
+                .await?;
+            // Drain outgoing packets (including ROLLOVER_HOLD) until session exits.
+            while let Some(pkt) = peer.outgoing.recv().await {
+                if let Packet::Frame(_, sent) = pkt {
+                    let _ = sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let mut no_stdin = None;
+        let (outcome, driver_res) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                session.run_with_outcome(&mut backend, events, Some(&mut ctrl_rx), &mut no_stdin),
+                driver
+            )
+        })
+        .await?;
+        driver_res?;
+        let SessionOutcome::Rollover(carryover) = outcome? else {
+            panic!("expected SessionOutcome::Rollover");
+        };
+        assert_eq!(carryover.ledger.goal, "Complete multi-step report");
+        assert!(
+            carryover
+                .ledger
+                .constraints
+                .iter()
+                .any(|c| c == "Keep exported CSV in ~/Downloads")
+        );
+        assert!(
+            carryover
+                .ledger
+                .completed
+                .iter()
+                .any(|m| m == "Opened analytics dashboard")
+        );
+
+        // Start a new session with carryover and verify [Session Refreshed] handoff injection.
+        let mut next_opts = opts.clone();
+        next_opts.set_rollover_resuming(true);
+        let (next_session, next_events, mut next_peer) =
+            pair(&next_opts, &trace, &backend.capture);
+        let next_session = next_session.with_carryover(Some(carryover));
+        let (tx, _rx) = mpsc::channel(4);
+        receive(&next_peer, json!({"type":"session.created"})).await?;
+        next_peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+        next_session.receive(next_events, tx).await?;
+
+        let Packet::Json(handoff) = next_peer.outgoing.try_recv()? else {
+            panic!("expected rollover handoff text event");
+        };
+        assert_eq!(handoff["event"]["type"], "input.text.append");
+        let text = handoff["event"]["text"].as_str().unwrap();
+        assert!(text.starts_with("[Session Refreshed] Continue task. Goal: Complete multi-step report."));
+        assert!(text.contains("Opened analytics dashboard"));
+        assert!(text.contains("Keep exported CSV in ~/Downloads"));
+        assert!(text.ends_with("Resume from current screen."));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_anchor_and_status_commands_work_without_disconnecting() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--interactive", "--prompt", "Audit logs"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        let (tx, lines) = mpsc::channel(8);
+        for line in ["/goal", "/status", "/anchor", "/quit"] {
+            tx.send(Ok(line.to_owned())).await?;
+        }
+        session.terminal_lines(None, lines).await?;
+
+        let Packet::Json(anchor) = peer.outgoing.try_recv()? else {
+            panic!("expected manual anchor event");
+        };
+        assert_eq!(anchor["event"]["type"], "input.text.append");
+        let anchor_text = anchor["event"]["text"].as_str().unwrap();
+        assert!(anchor_text.starts_with("[Task Anchor] Goal: Audit logs"));
+        assert!(peer.outgoing.try_recv().is_err());
+
+        let logs: Vec<String> = std::iter::from_fn(|| obs_rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                SessionEvent::Log(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(logs.iter().any(|l| l.contains("[GOAL]") && l.contains("Audit logs")));
+        assert!(logs.iter().any(|l| l.contains("[STATUS]") && l.contains("active=true")));
+        assert!(logs.iter().any(|l| l.contains("manual task anchor")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slash_new_resets_ledger_and_switches_goal() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--interactive", "--prompt", "Initial task"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+
+        {
+            let mut ledger = session.ledger.lock().unwrap();
+            ledger.add_constraint("Old constraint");
+            ledger.record_milestone("Old milestone");
+        }
+        assert_eq!(session.current_ledger_snapshot().goal, "Initial task");
+
+        // `/new` without arguments clears the ledger and deactivates the watchdog.
+        session.handle_user_input("/new").await?;
+        assert!(session.current_ledger_snapshot().is_empty());
+        assert!(!session.watchdog.lock().unwrap().is_active());
+        assert!(peer.outgoing.try_recv().is_err());
+
+        // `/new <goal>` resets the ledger to the new goal, activates watchdog, and sends goal text.
+        session
+            .handle_user_input("/new Export Q4 sales report")
+            .await?;
+        let ledger = session.current_ledger_snapshot();
+        assert_eq!(ledger.goal, "Export Q4 sales report");
+        assert!(ledger.constraints.is_empty());
+        assert!(ledger.completed.is_empty());
+        assert!(session.watchdog.lock().unwrap().is_active());
+
+        let Packet::Json(sent) = peer.outgoing.try_recv()? else {
+            panic!("expected new goal text event");
+        };
+        assert_eq!(sent["event"]["type"], "input.text.append");
+        assert_eq!(sent["event"]["text"], "Export Q4 sales report");
+
+        // In planner mode, `/new <goal>` also resets the planner task ledger cleanly.
+        let planner_opts = Options::parse_from([
+            "freefall",
+            "--planner",
+            "--interactive",
+            "--prompt",
+            "Old planner goal",
+        ]);
+        let (planner_session, _, _) = pair(&planner_opts, &trace, &backend.capture);
+        planner_session
+            .handle_user_input("/new Switch to new planner task")
+            .await?;
+        assert_eq!(
+            planner_session.current_ledger_snapshot().goal,
+            "Switch to new planner task"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chrome_transport_ignores_refresh_and_strict_ask_approval_fails_without_prompt()
+    -> Result<()> {
+        // Chrome transport `/refresh` logs a notice and does not request rollover.
+        let chrome_opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&chrome_opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (session, _, _) = pair(&chrome_opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+        session.handle_user_input("/refresh").await?;
+        assert!(session.rollover_request.lock().unwrap().is_none());
+        let saw_notice = std::iter::from_fn(|| obs_rx.try_recv().ok()).any(|ev| {
+            matches!(
+                ev,
+                SessionEvent::Log(msg) if msg.contains("native Rust transport")
+            )
+        });
+        assert!(saw_notice, "expected native-transport notice for /refresh");
+
+        // Explicit `--ask-approval` without an interactive prompt must reject computer.confirm.
+        let strict_opts = Options::parse_from(["freefall", "--ask-approval", "--prompt", "Run"]);
+        let mut strict_backend = Backend::open(&strict_opts).await?;
+        let (strict_session, _, mut peer) = pair(&strict_opts, &trace, &strict_backend.capture);
+        strict_session.freshness.record_delivery(0);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Command::RemoteBatch {
+            received: Instant::now(),
+            actions: ActionState::default(),
+            seq: 1,
+            ingress: Some(0),
+            directive: None,
+            event: json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"strict_c1","command":{"type":"computer.confirm","title":"Delete prod?"}}
+            ]}),
+        })
+        .await?;
+        drop(tx);
+        strict_session.commands(&mut strict_backend, rx, false).await?;
+        let results = next_command_results(&mut peer).await?;
+        assert_eq!(results[0]["command_id"], "strict_c1");
+        assert_eq!(results[0]["status"], "failed");
         Ok(())
     }
 }

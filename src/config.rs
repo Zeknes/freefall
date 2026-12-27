@@ -41,9 +41,25 @@ pub enum ActionSpeed {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PlannerMode {
-    #[default]
     Step,
+    #[default]
     Continuous,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerProvider {
+    #[default]
+    Auto,
+    CodexResponses,
+    CodexCli,
+    #[serde(alias = "openai_compat")]
+    #[value(
+        alias = "openai-compat",
+        alias = "openai_compat",
+        alias = "open_ai_compat"
+    )]
+    OpenAiCompat,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -67,6 +83,16 @@ pub struct PlannerConfig {
     pub enabled: bool,
     pub mode: PlannerMode,
     pub tools: PlannerTools,
+    pub provider: PlannerProvider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_yaml_provider: Option<String>,
+    pub max_image_width: u32,
+    pub thread_rotate_turns: u32,
+    pub timeout_seconds: u64,
     pub model: String,
     pub interval_seconds: u64,
     pub review_on_report: bool,
@@ -87,6 +113,13 @@ impl Default for PlannerConfig {
             enabled: false,
             mode: PlannerMode::default(),
             tools: PlannerTools::default(),
+            provider: PlannerProvider::default(),
+            api_base: None,
+            api_key_env: None,
+            models_yaml_provider: None,
+            max_image_width: 1280,
+            thread_rotate_turns: 15,
+            timeout_seconds: 45,
             model: "gpt-6.3-astra".into(),
             interval_seconds: 15,
             review_on_report: true,
@@ -96,6 +129,64 @@ impl Default for PlannerConfig {
             instructions: String::new(),
             brief: String::new(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LongContextConfig {
+    pub enabled: bool,
+    pub anchor_every_actions: u64,
+    pub anchor_interval_seconds: u64,
+    pub min_anchor_gap_seconds: u64,
+    pub stall_visual_seconds: u64,
+    pub stall_actions_without_change: u64,
+    pub stall_consecutive_failures: u32,
+    pub stall_repeated_kind_streak: u32,
+    pub rollover_enabled: bool,
+    pub rollover_after_seconds: u64,
+    pub rollover_after_actions: u64,
+    pub rollover_after_stall_anchors: u32,
+}
+
+impl Default for LongContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            anchor_every_actions: 12,
+            anchor_interval_seconds: 90,
+            min_anchor_gap_seconds: 20,
+            stall_visual_seconds: 35,
+            stall_actions_without_change: 6,
+            stall_consecutive_failures: 3,
+            stall_repeated_kind_streak: 5,
+            rollover_enabled: true,
+            rollover_after_seconds: 600,
+            rollover_after_actions: 80,
+            rollover_after_stall_anchors: 2,
+        }
+    }
+}
+
+impl LongContextConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.min_anchor_gap_seconds <= 3600,
+            "Use long_context.min_anchor_gap_seconds <= 3600"
+        );
+        ensure!(
+            self.anchor_interval_seconds <= 7200,
+            "Use long_context.anchor_interval_seconds <= 7200"
+        );
+        ensure!(
+            self.rollover_after_seconds <= 86400,
+            "Use long_context.rollover_after_seconds <= 86400"
+        );
+        Ok(())
     }
 }
 
@@ -137,6 +228,27 @@ impl PlannerConfig {
             self.service_tier.is_empty() || is_identifier(&self.service_tier),
             "Use a planner service_tier such as fast, or leave it empty"
         );
+        ensure!(
+            (256..=4096).contains(&self.max_image_width),
+            "Use a planner max_image_width between 256 and 4096"
+        );
+        ensure!(
+            (5..=600).contains(&self.timeout_seconds),
+            "Use a planner timeout_seconds between 5 and 600"
+        );
+        for (name, field) in [
+            ("api_base", &self.api_base),
+            ("api_key_env", &self.api_key_env),
+            ("models_yaml_provider", &self.models_yaml_provider),
+        ] {
+            if let Some(value) = field {
+                let trimmed = value.trim();
+                ensure!(
+                    !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+                    "Use a valid single-line planner {name}"
+                );
+            }
+        }
         Self::validate_interval(self.interval_seconds)
     }
 
@@ -291,6 +403,8 @@ pub struct ConfigFile {
     pub wake_word: Option<WakeWordSetting>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planner: Option<PlannerConfig>,
+    #[serde(default, skip_serializing_if = "LongContextConfig::is_default")]
+    pub long_context: LongContextConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtc_http_proxy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,6 +491,7 @@ impl ConfigFile {
         if let Some(planner) = &self.planner {
             planner.validate()?;
         }
+        self.long_context.validate()?;
         if let Some(proxy) = &self.rtc_http_proxy {
             parse_rtc_http_proxy(proxy)?;
         }
@@ -709,10 +824,22 @@ mod tests {
                 enabled: true,
                 mode: PlannerMode::Continuous,
                 tools: PlannerTools::Full,
+                provider: PlannerProvider::OpenAiCompat,
+                api_base: Some("http://127.0.0.1:4000/v1".into()),
+                api_key_env: Some("OPENAI_API_KEY".into()),
+                models_yaml_provider: Some("tokenhub".into()),
+                max_image_width: 1024,
+                thread_rotate_turns: 12,
+                timeout_seconds: 60,
                 instructions: "Keep the queue moving.".into(),
                 brief: "Review urgent items first.".into(),
                 ..Default::default()
             }),
+            long_context: LongContextConfig {
+                anchor_every_actions: 10,
+                rollover_after_seconds: 480,
+                ..Default::default()
+            },
             rtc_http_proxy: Some("127.0.0.1:8080".into()),
             ios_wda_url: Some("http://127.0.0.1:8100".into()),
             ios_mjpeg_url: Some("off".into()),

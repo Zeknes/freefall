@@ -21,11 +21,34 @@ use crate::{
         encode_raw_header,
     },
     ice::{IceState, IceTracker},
+    ink::Tone,
     options::{Mode, Options},
     process::Worker,
     protocol::{self, Trace},
-    session::{self, ConnectionState, ControlCommand, Packet, SessionEvent},
+    session::{
+        self, ConnectionState, ControlCommand, Packet, RolloverCarryover, SessionEvent,
+        SessionOutcome,
+    },
 };
+
+const MAX_CONSECUTIVE_ROLLOVER_FAILURES: u32 = 3;
+const ROLLOVER_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+
+fn apply_rollover_carryover(session_opts: &mut Options, carryover: &RolloverCarryover) {
+    session_opts.set_rollover_resuming(true);
+    if let Some(muted) = carryover.mic_muted {
+        session_opts.set_mic(!muted);
+    }
+    if let Some(ref ctx) = carryover.session_context {
+        session_opts.set_session_context(Some(ctx.clone()));
+    }
+    if let Some(interval) = carryover.planner_interval {
+        session_opts.set_planner_interval(interval);
+    }
+    if let Some(review_on_report) = carryover.planner_review_on_report {
+        session_opts.set_planner_review_on_report(review_on_report);
+    }
+}
 
 async fn send<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()> {
     ensure!(
@@ -193,99 +216,211 @@ async fn drain(worker: &mut Worker, trace: &Trace) -> Result<()> {
 }
 
 pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<()> {
-    let limit = opts.limit().context("Missing session timeout")?;
-    let capture_deadline = tokio::time::Instant::now() + limit;
+    let limit = opts.limit();
+    let capture_deadline = limit.map(|d| tokio::time::Instant::now() + d);
     if opts.mode != Mode::Sandbox {
+        let capture_check = async {
+            match capture_deadline {
+                Some(dl) => {
+                    tokio::time::timeout_at(dl, backend.capture.frame(FrameEncoding::NativeRaw))
+                        .await
+                        .context("Timed out checking screen capture")?
+                        .context("Cannot capture the screen before connecting")
+                }
+                None => backend
+                    .capture
+                    .frame(FrameEncoding::NativeRaw)
+                    .await
+                    .context("Cannot capture the screen before connecting"),
+            }
+        };
         tokio::select! {
             signal = crate::interrupt() => return signal,
-            frame = tokio::time::timeout_at(capture_deadline, backend.capture.frame(FrameEncoding::NativeRaw)) => {
-                frame.context("Timed out checking screen capture")?
-                    .context("Cannot capture the screen before connecting")?;
+            frame = capture_check => {
+                frame?;
             }
         }
     }
     let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     crate::auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
-    let deadline = tokio::time::Instant::now() + limit;
-    let mut worker = Worker::start("freefall-rtc", [])?;
-    let ice = Arc::new(Mutex::new(IceTracker::default()));
-    let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
-    let session = session.with_ice_tracker(Arc::clone(&ice));
-    let ready = peer.ready;
-    let mut writer = None;
+    let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+
+    let mut carryover: Option<RolloverCarryover> = None;
+    let mut rollover_reconnecting = false;
+    let mut consecutive_rollover_failures: u32 = 0;
+    let mut ever_ready = false;
     let mut interrupted = false;
-    let result = {
-        let exchange = async {
-            handshake(
-                opts,
-                &backend,
-                &mut worker,
-                &trace,
-                session.planner_client(),
-                session.memory.clone(),
-                &ice,
-            )
-            .await?;
-            let stdin = worker.writer.take().context("Media input closed")?;
-            // Finish writing any in-flight packet before closing the pipe.
-            writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
-            tokio::select! {
-                result = session.run(&mut backend,events) => result?,
-                result = read(&mut worker.reader, peer.incoming, &ice) => result?,
-            }
-            ensure!(
-                *ready.borrow(),
-                "{}",
-                ice.lock()
-                    .unwrap()
-                    .format_startup_error("Connection closed before the session started")
-            );
-            Ok(())
+    let mut stdin_rx = if opts.interactive {
+        Some(session::spawn_stdin_reader()?)
+    } else {
+        None
+    };
+
+    let final_result: Result<()> = loop {
+        let mut session_opts = opts.clone();
+        if let Some(ref c) = carryover {
+            apply_rollover_carryover(&mut session_opts, c);
+        }
+        let mut worker = match Worker::start("freefall-rtc", []) {
+            Ok(worker) => worker,
+            Err(e) => break Err(e),
         };
-        tokio::select! {
-            result = exchange => result,
-            signal = crate::interrupt() => {interrupted=true;signal}
-            _ = tokio::time::sleep_until(deadline) => {
-                if *ready.borrow() {
-                    println!("[TIMEOUT] Reached {}s",limit.as_secs_f64());
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!(
-                        "{}",
-                        ice.lock()
-                            .unwrap()
-                            .format_startup_error("Timed out before the session started")
-                    ))
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        let (session, events, peer) = session::pair(&session_opts, &trace, &backend.capture);
+        let session = session
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_carryover(carryover.clone());
+        let ready = peer.ready;
+        let mut writer = None;
+
+        let limit_wait = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending().await,
+            }
+        };
+
+        let result: Result<SessionOutcome> = {
+            let exchange = async {
+                handshake(
+                    &session_opts,
+                    &backend,
+                    &mut worker,
+                    &trace,
+                    session.planner_client(),
+                    session.memory.clone(),
+                    &ice,
+                )
+                .await?;
+                let stdin = worker.writer.take().context("Media input closed")?;
+                // Finish writing any in-flight packet before closing the pipe.
+                writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
+                let outcome = tokio::select! {
+                    result = session.run_with_outcome(&mut backend, events, None, &mut stdin_rx) => result?,
+                    result = read(&mut worker.reader, peer.incoming, &ice) => {
+                        result?;
+                        SessionOutcome::Completed
+                    }
+                };
+                ensure!(
+                    *ready.borrow(),
+                    "{}",
+                    ice.lock()
+                        .unwrap()
+                        .format_startup_error("Connection closed before the session started")
+                );
+                Ok(outcome)
+            };
+            tokio::select! {
+                result = exchange => result,
+                signal = crate::interrupt() => {
+                    interrupted = true;
+                    signal.map(|()| SessionOutcome::Completed)
+                }
+                _ = limit_wait => {
+                    if *ready.borrow() {
+                        if let Some(limit) = limit {
+                            println!("[TIMEOUT] Reached {}s", limit.as_secs_f64());
+                        }
+                        Ok(SessionOutcome::Completed)
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            ice.lock()
+                                .unwrap()
+                                .format_startup_error("Timed out before the session started")
+                        ))
+                    }
                 }
             }
+        };
+
+        let was_ready = *ready.borrow();
+        ever_ready |= was_ready;
+        if was_ready {
+            rollover_reconnecting = false;
+            carryover = None;
+            consecutive_rollover_failures = 0;
+        }
+        let close = async {
+            let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
+            if drained.is_err() {
+                let _ = worker.child.kill().await;
+            }
+            if let Some(writer) = writer {
+                writer.await??;
+            }
+            drained.context("Timed out stopping freefall-rtc")?
+        };
+
+        match result {
+            Ok(SessionOutcome::Rollover(next_carryover)) if !interrupted => {
+                trace.record(
+                    "rollover",
+                    &json!({"transport":"rust","reason":next_carryover.reason}),
+                );
+                println!(
+                    "[SESSION] Refreshing connection to preserve long context ({})",
+                    next_carryover.reason
+                );
+                let _ = close.await;
+                if let Err(e) = backend.release_inputs().await {
+                    break Err(e);
+                }
+                consecutive_rollover_failures = 0;
+                carryover = Some(next_carryover);
+                rollover_reconnecting = true;
+                continue;
+            }
+            Err(e)
+                if rollover_reconnecting
+                    && !was_ready
+                    && carryover.is_some()
+                    && !interrupted
+                    && consecutive_rollover_failures < MAX_CONSECUTIVE_ROLLOVER_FAILURES =>
+            {
+                consecutive_rollover_failures += 1;
+                eprintln!(
+                    "[SESSION] Rollover reconnect attempt {consecutive_rollover_failures}/{MAX_CONSECUTIVE_ROLLOVER_FAILURES} failed: {e:#}"
+                );
+                let _ = close.await;
+                let _ = backend.release_inputs().await;
+                tokio::select! {
+                    signal = crate::interrupt() => {
+                        break signal;
+                    }
+                    _ = tokio::time::sleep(ROLLOVER_RECONNECT_BACKOFF) => {}
+                }
+                continue;
+            }
+            other => {
+                trace.record("end", &json!({"transport":"rust"}));
+                let (closed, reset) = tokio::join!(close, backend.reset());
+                if ever_ready {
+                    session::clear_speech(opts.transport());
+                }
+                if let Err(e) = &other
+                    && reset.is_err()
+                {
+                    eprintln!("[SESSION] {e:#}");
+                }
+                reset?;
+                other?;
+                if !interrupted {
+                    closed?;
+                }
+                break Ok(());
+            }
         }
     };
-    trace.record("end", &json!({"transport":"rust"}));
-    let close = async {
-        let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
-        if drained.is_err() {
-            let _ = worker.child.kill().await;
+
+    if final_result.is_err() {
+        let _ = backend.reset().await;
+        if ever_ready {
+            session::clear_speech(opts.transport());
         }
-        if let Some(writer) = writer {
-            writer.await??;
-        }
-        drained.context("Timed out stopping freefall-rtc")?
-    };
-    let (closed, reset) = tokio::join!(close, backend.reset());
-    if *ready.borrow() {
-        session::clear_speech(opts.transport());
     }
-    if let Err(e) = &result
-        && reset.is_err()
-    {
-        eprintln!("[SESSION] {e:#}");
-    }
-    reset?;
-    result?;
-    if !interrupted {
-        closed?;
-    }
-    Ok(())
+    final_result
 }
 
 /// Run the native Rust WebRTC session under external UI control.
@@ -295,7 +430,7 @@ pub async fn run_controlled(
     opts: &Options,
     mut backend: Backend,
     trace: Trace,
-    control: mpsc::Receiver<ControlCommand>,
+    mut control: mpsc::Receiver<ControlCommand>,
     observer: mpsc::UnboundedSender<SessionEvent>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -343,113 +478,195 @@ pub async fn run_controlled(
         }
     }
 
-    let mut worker = match Worker::start("freefall-rtc", []) {
-        Ok(worker) => worker,
-        Err(e) => {
-            let reset = backend.reset().await;
-            let _ = observer.send(SessionEvent::Log(format!("Media worker error: {e:#}")));
-            if let Err(reset_err) = &reset {
-                let _ = observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
-            }
-            let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
-            reset?;
-            return Err(e);
-        }
-    };
-
-    let ice = Arc::new(Mutex::new(IceTracker::default()));
-    let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
-    let session = session
-        .with_observer(observer.clone())
-        .with_ice_tracker(Arc::clone(&ice));
-    let ready = peer.ready;
-    let mut writer = None;
+    let mut carryover: Option<RolloverCarryover> = None;
+    let mut rollover_reconnecting = false;
+    let mut consecutive_rollover_failures: u32 = 0;
+    let mut ever_ready = false;
     let mut cancelled = false;
+    let mut no_stdin: Option<mpsc::UnboundedReceiver<String>> = None;
 
-    let limit_wait = async {
-        match deadline {
-            Some(dl) => tokio::time::sleep_until(dl).await,
-            None => std::future::pending().await,
+    let final_result: Result<()> = loop {
+        let mut session_opts = opts.clone();
+        if let Some(ref c) = carryover {
+            apply_rollover_carryover(&mut session_opts, c);
         }
-    };
 
-    let result = {
-        let exchange = async {
-            handshake(
-                opts,
-                &backend,
-                &mut worker,
-                &trace,
-                session.planner_client(),
-                session.memory.clone(),
-                &ice,
-            )
-            .await?;
-            let stdin = worker.writer.take().context("Media input closed")?;
-            writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
-            tokio::select! {
-                result = session.run_with_control(&mut backend, events, Some(control)) => result?,
-                result = read(&mut worker.reader, peer.incoming, &ice) => result?,
+        let mut worker = match Worker::start("freefall-rtc", []) {
+            Ok(worker) => worker,
+            Err(e) => {
+                let reset = backend.reset().await;
+                let _ = observer.send(SessionEvent::Log(format!("Media worker error: {e:#}")));
+                if let Err(reset_err) = &reset {
+                    let _ =
+                        observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
+                }
+                let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+                reset?;
+                return Err(e);
             }
-            Ok::<(), anyhow::Error>(())
         };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                cancelled = true;
-                Ok(())
+
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        let (session, events, peer) = session::pair(&session_opts, &trace, &backend.capture);
+        let session = session
+            .with_observer(observer.clone())
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_carryover(carryover.clone());
+        let ready = peer.ready;
+        let mut writer = None;
+
+        let limit_wait = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending().await,
             }
-            result = exchange => result,
-            _ = limit_wait => {
-                if *ready.borrow() {
-                    if let Some(limit) = limit {
-                        let msg = format!("Reached {}s session limit", limit.as_secs_f64());
-                        println!("[TIMEOUT] {msg}");
-                        let _ = observer.send(SessionEvent::Log(msg));
+        };
+
+        let result: Result<SessionOutcome> = {
+            let exchange = async {
+                handshake(
+                    &session_opts,
+                    &backend,
+                    &mut worker,
+                    &trace,
+                    session.planner_client(),
+                    session.memory.clone(),
+                    &ice,
+                )
+                .await?;
+                let stdin = worker.writer.take().context("Media input closed")?;
+                writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
+                let outcome = tokio::select! {
+                    result = session.run_with_outcome(&mut backend, events, Some(&mut control), &mut no_stdin) => result?,
+                    result = read(&mut worker.reader, peer.incoming, &ice) => {
+                        result?;
+                        SessionOutcome::Completed
                     }
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!(
-                        "{}",
-                        ice.lock()
-                            .unwrap()
-                            .format_startup_error("Timed out before the session started")
-                    ))
+                };
+                Ok::<SessionOutcome, anyhow::Error>(outcome)
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    Ok(SessionOutcome::Completed)
+                }
+                result = exchange => result,
+                _ = limit_wait => {
+                    if *ready.borrow() {
+                        if let Some(limit) = limit {
+                            let msg = format!("Reached {}s session limit", limit.as_secs_f64());
+                            println!("[TIMEOUT] {msg}");
+                            let _ = observer.send(SessionEvent::Log(msg));
+                        }
+                        Ok(SessionOutcome::Completed)
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            ice.lock()
+                                .unwrap()
+                                .format_startup_error("Timed out before the session started")
+                        ))
+                    }
                 }
             }
+        };
+
+        let was_ready = *ready.borrow();
+        ever_ready |= was_ready;
+        if was_ready {
+            rollover_reconnecting = false;
+            carryover = None;
+            consecutive_rollover_failures = 0;
+        }
+        let close = async {
+            let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
+            if drained.is_err() {
+                let _ = worker.child.kill().await;
+            }
+            if let Some(writer) = writer {
+                let _ = writer.await;
+            }
+            drained.context("Timed out stopping freefall-rtc")?
+        };
+
+        match result {
+            Ok(SessionOutcome::Rollover(next_carryover)) if !cancelled => {
+                trace.record(
+                    "rollover",
+                    &json!({"transport":"rust","reason":next_carryover.reason}),
+                );
+                let _ = observer.send(SessionEvent::Status {
+                    text: "Refreshing session context…".into(),
+                    tone: Tone::Info,
+                });
+                let _ = observer.send(SessionEvent::Log(format!(
+                    "Refreshing session context ({})",
+                    next_carryover.reason
+                )));
+                let _ = close.await;
+                if let Err(e) = backend.release_inputs().await {
+                    let reset = backend.reset().await;
+                    let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
+                    let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+                    reset?;
+                    return Err(e);
+                }
+                consecutive_rollover_failures = 0;
+                carryover = Some(next_carryover);
+                rollover_reconnecting = true;
+                continue;
+            }
+            Err(e)
+                if rollover_reconnecting
+                    && !was_ready
+                    && carryover.is_some()
+                    && !cancelled
+                    && consecutive_rollover_failures < MAX_CONSECUTIVE_ROLLOVER_FAILURES =>
+            {
+                consecutive_rollover_failures += 1;
+                let _ = observer.send(SessionEvent::Log(format!(
+                    "Reconnect attempt {consecutive_rollover_failures}/{MAX_CONSECUTIVE_ROLLOVER_FAILURES} after session refresh: {e:#}"
+                )));
+                let _ = close.await;
+                let _ = backend.release_inputs().await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let reset = backend.reset().await;
+                        let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+                        reset?;
+                        break Ok(());
+                    }
+                    _ = tokio::time::sleep(ROLLOVER_RECONNECT_BACKOFF) => {}
+                }
+                continue;
+            }
+            other => {
+                trace.record("end", &json!({"transport":"rust"}));
+                let (closed, reset) = tokio::join!(close, backend.reset());
+                if ever_ready {
+                    session::clear_speech(opts.transport());
+                }
+
+                if let Err(e) = &other {
+                    let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
+                }
+                if let Err(e) = &reset {
+                    let _ = observer.send(SessionEvent::Log(format!("Reset error: {e:#}")));
+                }
+                let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+
+                reset?;
+                other?;
+                if !cancelled {
+                    closed?;
+                }
+                break Ok(());
+            }
         }
     };
-
-    trace.record("end", &json!({"transport":"rust"}));
-    let close = async {
-        let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
-        if drained.is_err() {
-            let _ = worker.child.kill().await;
-        }
-        if let Some(writer) = writer {
-            let _ = writer.await;
-        }
-        drained.context("Timed out stopping freefall-rtc")?
-    };
-    let (closed, reset) = tokio::join!(close, backend.reset());
-    if *ready.borrow() {
-        session::clear_speech(opts.transport());
-    }
-
-    if let Err(e) = &result {
-        let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
-    }
-    if let Err(e) = &reset {
-        let _ = observer.send(SessionEvent::Log(format!("Reset error: {e:#}")));
-    }
-    let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
-
-    reset?;
-    result?;
-    if !cancelled {
-        closed?;
-    }
-    Ok(())
+    final_result
 }
 
 #[tokio::test]

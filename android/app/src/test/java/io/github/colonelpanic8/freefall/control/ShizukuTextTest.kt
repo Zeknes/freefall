@@ -80,10 +80,24 @@ class ShizukuTextTest {
     }
 
     @Test
-    fun `wrong display password and unsafe selections fail before writing`() {
+    fun `password field falls back to direct write without throwing`() {
+        for (field in listOf(
+            FocusedTextField(0, "••", 2, 2, password = true),
+            FocusedTextField(0, null, 2, 2, password = true),
+            FocusedTextField(0, null, -1, -1, password = true),
+        )) {
+            for (clear in listOf(false, true)) {
+                val writes = mutableListOf<String>()
+                field.edit(0, "secret", clear, writes::add) { error("unnecessary selection") }
+                assertEquals(listOf("secret"), writes)
+            }
+        }
+    }
+
+    @Test
+    fun `wrong display and unsafe selections fail before writing`() {
         for (field in listOf(
             FocusedTextField(42, "", 0, 0),
-            FocusedTextField(0, "••", 2, 2, password = true),
             FocusedTextField(0, null, -1, -1),
             FocusedTextField(0, "abc", -1, -1),
             FocusedTextField(0, "abc", -1, 2),

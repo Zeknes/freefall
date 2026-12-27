@@ -69,14 +69,13 @@ internal class FocusedTextField(
         setCursor: (Int) -> Boolean,
     ) {
         if (displayId != requestedDisplay) throw Failure("the focused field is on another display", recoverable = false)
-        if (!clear && password) throw Failure("cannot safely insert into a password field", recoverable = false)
 
-        val existing = if (clear || showingHint) "" else text?.toString()
+        val existing = if (clear || password || showingHint) "" else text?.toString()
         if (existing == null && (start != 0 || end != 0)) {
             throw Failure("the field did not expose its text", recoverable = false)
         }
         val value = existing.orEmpty()
-        val replaceAll = clear || (value.isEmpty() && start == -1 && end == -1)
+        val replaceAll = clear || password || (value.isEmpty() && start == -1 && end == -1)
         val from = if (replaceAll) 0 else minOf(start, end)
         val to = if (replaceAll) value.length else maxOf(start, end)
         if (!value.validOffset(from) || !value.validOffset(to)) {

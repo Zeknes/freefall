@@ -29,6 +29,7 @@ async fn fake_model(
         config.interval_seconds = interval_seconds;
         // These tests drive the fake HTTP planner model, not the local Codex agent.
         config.tools = PlannerTools::Limited;
+        config.provider = PlannerProvider::CodexResponses;
     }
     let (send, requests) = mpsc::unbounded_channel();
     let app = Router::new().route(
@@ -78,15 +79,17 @@ fn priorities(items: &[&str]) -> String {
 
 #[test]
 fn queues_are_bounded_and_each_objective_is_validated() -> Result<()> {
-    let full = priorities(&["é".repeat(240).as_str(); 6]);
-    assert_eq!(codex::decode(full.as_bytes())?.queue.len(), 6);
+    let full = priorities(&["é".repeat(480).as_str(); 12]);
+    assert_eq!(codex::decode(full.as_bytes())?.queue.len(), 12);
+    // `@ff` local actions are allowed inside planner queue items.
+    let with_ff = priorities(&["Read", "@ff local"]);
+    assert_eq!(codex::decode(with_ff.as_bytes())?.queue, ["Read", "@ff local"]);
     for invalid in [
         priorities(&[]),
-        priorities(&["item"; 7]),
+        priorities(&["item"; 13]),
         priorities(&[" ", "Read"]),
-        priorities(&["a", &"b".repeat(241)]),
+        priorities(&["a", &"b".repeat(481)]),
         priorities(&["Read", "First\nSecond"]),
-        priorities(&["Read", "@ff local"]),
         response("set_plan", "Missing queue", "Read"),
         tool_response(
             "update_queue",
@@ -110,6 +113,17 @@ fn only_complete_valid_tool_calls_can_reach_skydive() {
         codex::decode(complete.as_bytes()).unwrap().tool,
         Tool::SetDirective
     );
+    // `@ff` local actions and expanded memory/text limits are accepted.
+    assert_eq!(
+        codex::decode(response("message_skydive", "", "@ff test").as_bytes())
+            .unwrap()
+            .text,
+        "@ff test"
+    );
+    assert!(
+        codex::decode(response("set_directive", &"a".repeat(6000), &"b".repeat(1024)).as_bytes())
+            .is_ok()
+    );
     for stream in [
         partial.to_string(),
         end.to_string(),
@@ -127,10 +141,9 @@ fn only_complete_valid_tool_calls_can_reach_skydive() {
         complete.replace("response.completed", "response.incomplete"),
         response("set_directive", "", "   "),
         response("set_directive", "", "First\nSecond"),
-        response("message_skydive", "", "@ff test"),
-        response("set_directive", "", &"a".repeat(481)),
+        response("set_directive", "", &"a".repeat(1025)),
         response("wait_for_update", "", "Unrequested advice"),
-        response("finish_task", &"a".repeat(1601), "Finished"),
+        response("finish_task", &"a".repeat(6001), "Finished"),
         response("click", "", "Direct action"),
     ] {
         assert!(codex::decode(stream.as_bytes()).is_err());
@@ -249,6 +262,8 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
     let mut opts = Options::parse_from([
         "freefall",
         "--planner",
+        "--planner-mode",
+        "step",
         "--prompt",
         "Sort the queue",
         "--context",
@@ -298,7 +313,10 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
             .send(response("set_directive", "Queue open", "Group by priority"))
             .unwrap();
         let event = next_event(&mut peer).await?;
-        assert_eq!(event["text"], "[Planner] Directive: Group by priority");
+        assert_eq!(
+            event["text"],
+            "[Planner] Directive: Group by priority [Goal: Sort the queue]"
+        );
         let (_, body, answer) = next_review(&mut peer, &mut requests).await?;
         assert_eq!(body["instructions"], first["instructions"]);
         assert_eq!(body["input"][0]["name"], "set_directive");
@@ -483,13 +501,13 @@ async fn continuous_reviews_deliver_a_whole_queue_and_trace_silent_turns() -> Re
         assert_eq!(tools(&first), ["set_plan", "ask_user", "finish_task"]);
         assert_eq!(
             first["tools"][0]["parameters"]["required"],
-            json!(["memory", "text", "queue"])
+            json!(["memory", "text", "queue", "ledger_patch"])
         );
         answer.send(plan("Read only")).unwrap();
         let initial = next_event(&mut peer).await?;
         assert_eq!(
             initial["text"],
-            "[Planner] Directive: Read only Queue: 1. Check priority 2. Read status"
+            "[Planner] Directive: Read only Queue: 1. Check priority 2. Read status [Goal: Inspect the list]"
         );
         accept(&peer, &initial).await?;
         let accepted = next_activity(&mut log).await;
@@ -513,7 +531,7 @@ async fn continuous_reviews_deliver_a_whole_queue_and_trace_silent_turns() -> Re
         let update = next_event(&mut peer).await?;
         assert_eq!(
             update["text"],
-            "[Planner] Directive: Read only Queue: 1. Read status 2. Compare rows"
+            "[Planner] Directive: Read only Queue: 1. Read status 2. Compare rows [Goal: Inspect the list]"
         );
         assert_ne!(update["event_id"], initial["event_id"]);
         accept(&peer, &update).await?;
@@ -762,7 +780,13 @@ async fn held_modifiers_and_explicit_waits_do_not_overlap() -> Result<()> {
 
 #[tokio::test]
 async fn typed_corrections_pause_and_questions_stay_with_the_parent() -> Result<()> {
-    let opts = Options::parse_from(["freefall", "--planner", "--bar"]);
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--bar",
+    ]);
     let trace = Trace::default();
     let mut backend = Backend::open(&opts).await?;
     let (mut session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
@@ -866,7 +890,7 @@ async fn typed_corrections_pause_and_questions_stay_with_the_parent() -> Result<
         incoming(&peer, json!({"type":"computer.safety.started"})).await?;
         incoming(
             &peer,
-            json!({"type":"computer.safety.finished","outcome":"blocked"}),
+            json!({"type":"computer.safety.finished","outcome":"blocked","explanation":"Form button blocked"}),
         )
         .await?;
         loop {
@@ -876,10 +900,27 @@ async fn typed_corrections_pause_and_questions_stay_with_the_parent() -> Result<
             }
         }
         let _ = pending.send(response("set_directive", "old", "Stale guidance"));
-        submit("Another goal").await?;
-        let (context, body, _pending) = next_review(&mut peer, &mut requests).await?;
-        assert_eq!(context["task"]["goal"], "Another goal");
-        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        // Safety block preserves the current task goal and triggers an immediate replan with failure history.
+        let (context, _, _pending) = next_review(&mut peer, &mut requests).await?;
+        assert_eq!(context["task"]["goal"], "Inspect these rows");
+        let reports = context["task"]["progress"]["reports"].as_array().unwrap();
+        assert!(
+            reports.iter().any(|r| {
+                r["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Safety check blocked"))
+            }),
+            "expected safety block observation in reports: {reports:?}"
+        );
+        let failed = context["task"]["ledger"]["failed_approaches"]
+            .as_array()
+            .unwrap();
+        assert!(
+            failed.iter().any(|f| {
+                f.as_str().is_some_and(|t| t.contains("Safety block"))
+            }),
+            "expected safety block in ledger failed_approaches: {failed:?}"
+        );
         tx.send(ControlCommand::Disconnect).await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -895,7 +936,14 @@ async fn typed_corrections_pause_and_questions_stay_with_the_parent() -> Result<
 
 #[tokio::test]
 async fn a_lost_capture_discards_advice_without_waiving_the_interval() -> Result<()> {
-    let opts = Options::parse_from(["freefall", "--planner", "--prompt", "Review the queue"]);
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--prompt",
+        "Review the queue",
+    ]);
     let trace = Trace::default();
     let backend = Backend::open(&opts).await?;
     let (mut session, _events, mut peer) = session::pair(&opts, &trace, &backend.capture);
@@ -943,7 +991,14 @@ async fn a_lost_capture_discards_advice_without_waiving_the_interval() -> Result
 
 #[tokio::test]
 async fn explicit_reports_wake_the_parent_and_prevent_stale_completion() -> Result<()> {
-    let opts = Options::parse_from(["freefall", "--planner", "--prompt", "Sort the queue"]);
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--prompt",
+        "Sort the queue",
+    ]);
     let planner = Planner::new(&opts).unwrap();
     let call = |name, text| codex::decode(response(name, "", text).as_bytes());
     let directive = planner
@@ -974,7 +1029,14 @@ async fn explicit_reports_wake_the_parent_and_prevent_stale_completion() -> Resu
 
 #[tokio::test]
 async fn changing_review_timing_keeps_work_active_and_reports_unread() -> Result<()> {
-    let opts = Options::parse_from(["freefall", "--planner", "--prompt", "Sort the queue"]);
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--prompt",
+        "Sort the queue",
+    ]);
     let trace = Trace::default();
     let backend = Backend::open(&opts).await?;
     let (session, _, mut peer) = session::pair(&opts, &trace, &backend.capture);
@@ -1050,7 +1112,14 @@ async fn a_longer_interval_can_defer_a_frame_before_the_request_starts() -> Resu
 
 #[tokio::test]
 async fn replacing_a_directive_invalidates_already_queued_actions() -> Result<()> {
-    let opts = Options::parse_from(["freefall", "--planner", "--prompt", "Test selections"]);
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--prompt",
+        "Test selections",
+    ]);
     let trace = Trace::default();
     let mut backend = Backend::open(&opts).await?;
     let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
@@ -1115,6 +1184,8 @@ async fn asked_approval_can_deny_without_retiring_the_goal() -> Result<()> {
     let opts = Options::parse_from([
         "freefall",
         "--planner",
+        "--planner-mode",
+        "step",
         "--bar",
         "--ask-approval",
         "--prompt",
@@ -1217,7 +1288,14 @@ async fn chrome_bar_planner_writes_trace_without_ui_only_websocket_packets() -> 
 async fn planner_routes_text1_ink_replies_without_drawing_on_overlay() -> Result<()> {
     use crate::renderer::{Applied, Renderer, Request};
 
-    let opts = Options::parse_from(["freefall", "--planner", "--prompt", "Report progress"]);
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--prompt",
+        "Report progress",
+    ]);
     let trace = Trace::default();
     let mut backend = Backend::open(&opts).await?;
     let (renderer, mut draw_requests) = Renderer::channel();
@@ -1305,6 +1383,8 @@ async fn planner_routes_text1_ink_replies_without_drawing_on_overlay() -> Result
     let opts = Options::parse_from([
         "freefall",
         "--planner",
+        "--planner-mode",
+        "step",
         "--no-overlay",
         "--prompt",
         "Report without overlay",
@@ -1379,10 +1459,10 @@ async fn continuous_mode_keeps_active_plan_across_transient_review_failures() ->
         let first = next_event(&mut peer).await?;
         accept(&peer, &first).await?;
 
-        // Two transient review failures must keep the active plan running without sending Hold.
-        for attempt in ["(1/3)", "(2/3)"] {
+        // Transient review failures below MAX_CONTINUOUS_REVIEW_FAILURES (6) must keep the active plan running.
+        for attempt in ["(1/6)", "(2/6)"] {
             let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
-            answer.send(priorities(&[&"x".repeat(241)])).unwrap();
+            answer.send(priorities(&[&"x".repeat(481)])).unwrap();
             loop {
                 if matches!(log.recv().await.unwrap(), SessionEvent::Log(line) if line.contains("Keeping current plan") && line.contains(attempt))
                 {
@@ -1408,8 +1488,8 @@ async fn continuous_mode_keeps_active_plan_across_transient_review_failures() ->
         assert!(updated["text"].as_str().unwrap().contains("Step three"));
         accept(&peer, &updated).await?;
 
-        // Three consecutive failures in a row should pause and send Hold.
-        for _ in 0..3 {
+        // Six consecutive failures in a row should pause and send Hold.
+        for _ in 0..MAX_CONTINUOUS_REVIEW_FAILURES {
             let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
             answer
                 .send("data: {\"type\":\"response.failed\"}\n\n".into())
@@ -1420,7 +1500,7 @@ async fn continuous_mode_keeps_active_plan_across_transient_review_failures() ->
         peer.incoming.send(json!({"kind":"dc_closed"})).await?;
         Ok::<_, anyhow::Error>(())
     };
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(25), async {
         tokio::try_join!(
             session.with_observer(observer).run(&mut backend, events),
             drive
@@ -1564,6 +1644,378 @@ fn work_drying_up_brings_the_next_review_forward() {
     state.config.review_on_report = true;
     state.config.mode = PlannerMode::Step;
     assert_eq!(state.review_at(last), scheduled);
+}
+
+#[test]
+fn full_mode_without_codex_binary_falls_back_gracefully() {
+    let full_auto = PlannerConfig {
+        provider: PlannerProvider::Auto,
+        tools: PlannerTools::Full,
+        ..Default::default()
+    };
+    let (resolved, notice) = resolve_provider_with(&full_auto, false);
+    assert_eq!(resolved, ResolvedProvider::CodexResponses);
+    assert!(notice.is_some());
+
+    let (resolved_present, notice_present) = resolve_provider_with(&full_auto, true);
+    assert_eq!(resolved_present, ResolvedProvider::CodexCli);
+    assert!(notice_present.is_none());
+
+    let compat_by_base = PlannerConfig {
+        provider: PlannerProvider::Auto,
+        api_base: Some("http://127.0.0.1:8080/v1".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_provider_with(&compat_by_base, true),
+        (ResolvedProvider::OpenAiCompat, None)
+    );
+
+    let compat_by_yaml = PlannerConfig {
+        provider: PlannerProvider::Auto,
+        models_yaml_provider: Some("stabilizer-proart".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_provider_with(&compat_by_yaml, true),
+        (ResolvedProvider::OpenAiCompat, None)
+    );
+
+    let explicit_cli_missing = PlannerConfig {
+        provider: PlannerProvider::CodexCli,
+        ..Default::default()
+    };
+    let (resolved_cli, notice_cli) = resolve_provider_with(&explicit_cli_missing, false);
+    assert_eq!(resolved_cli, ResolvedProvider::CodexResponses);
+    assert!(notice_cli.is_some());
+}
+
+#[test]
+fn ledger_patch_merges_without_overwriting_prior_constraints_and_facts() -> Result<()> {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "continuous",
+        "--prompt",
+        "Publish release notes",
+    ]);
+    let planner = Planner::new(&opts).unwrap();
+    planner
+        .state
+        .lock()
+        .unwrap()
+        .task
+        .as_mut()
+        .unwrap()
+        .update("Do not overwrite existing draft");
+
+    let first_call = codex::decode(
+        tool_response(
+            "set_plan",
+            json!({
+                "memory": "Draft started",
+                "text": "Open editor and inspect draft",
+                "queue": ["Open editor"],
+                "ledger_patch": {
+                    "phase": "drafting",
+                    "completed_add": ["Opened browser"],
+                    "facts_add": ["Repo is freefall"],
+                    "failed_add": [],
+                    "next_check": "Editor loaded"
+                }
+            }),
+        )
+        .as_bytes(),
+    )?;
+    let first_event = planner.apply(first_call, 0, 0)?.event.unwrap();
+    let event_text = first_event["text"].as_str().unwrap();
+    assert!(event_text.contains("[Goal: Publish release notes | Phase: drafting]"));
+    planner.accepted(first_event["event_id"].as_str().unwrap());
+
+    // Second patch omits phase/completed_add and adds a new fact — prior history must stay intact.
+    let second_call = codex::decode(
+        tool_response(
+            "update_queue",
+            json!({
+                "memory": "",
+                "queue": ["Verify version tag"],
+                "ledger_patch": {
+                    "facts_add": ["Version 0.19"]
+                }
+            }),
+        )
+        .as_bytes(),
+    )?;
+    planner.apply(second_call, 0, 0)?;
+
+    let exported = planner.export_ledger().expect("ledger exported");
+    assert_eq!(exported.goal, "Publish release notes");
+    assert_eq!(exported.phase, "drafting");
+    assert_eq!(exported.constraints, vec!["Do not overwrite existing draft"]);
+    assert_eq!(exported.completed, vec!["Opened browser"]);
+    assert_eq!(exported.key_facts, vec!["Repo is freefall", "Version 0.19"]);
+    assert_eq!(exported.next_check, "Editor loaded");
+
+    // Restoring into a fresh planner preserves the entire ledger and goal.
+    let fresh_opts = Options::parse_from(["freefall", "--planner", "--interactive"]);
+    let restored = Planner::new(&fresh_opts).unwrap();
+    restored.restore_ledger(exported.clone());
+    assert_eq!(restored.export_ledger(), Some(exported));
+    Ok(())
+}
+
+#[test]
+fn safety_finished_blocked_preserves_goal_and_generation_while_recording_detail() {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "continuous",
+        "--prompt",
+        "Submit expense form",
+    ]);
+    let planner = Planner::new(&opts).unwrap();
+    let initial_gen = planner.state.lock().unwrap().goal_generation;
+
+    planner.safety_started();
+    assert!(planner.state.lock().unwrap().checking_safety);
+    planner.safety_finished_with_detail(true, Some("Confirm dialog blocked submit"));
+
+    let state = planner.state.lock().unwrap();
+    assert!(!state.checking_safety);
+    assert_eq!(
+        state.goal_generation, initial_gen,
+        "safety checks must not bump goal_generation or kill local Codex thread"
+    );
+    assert!(state.urgent);
+    let task = state
+        .task
+        .as_ref()
+        .expect("task must remain alive after safety block");
+    assert_eq!(task.goal, "Submit expense form");
+    assert!(
+        task.ledger
+            .failed_approaches
+            .iter()
+            .any(|f| f.contains("Confirm dialog blocked submit"))
+    );
+}
+
+#[tokio::test]
+async fn watchdog_stall_triggers_early_review_at_five_seconds() -> Result<()> {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "continuous",
+        "--planner-interval",
+        "60",
+        "--prompt",
+        "Download quarterly report",
+    ]);
+    let planner = Planner::new(&opts).unwrap();
+    let event = planner
+        .apply(codex::decode(plan("Navigate to reports").as_bytes())?, 0, 0)?
+        .event
+        .unwrap();
+    planner.accepted(event["event_id"].as_str().unwrap());
+    planner
+        .state
+        .lock()
+        .unwrap()
+        .task
+        .as_mut()
+        .unwrap()
+        .progress
+        .quiet_for(Duration::from_secs(20));
+
+    let last = Instant::now() - Duration::from_secs(10);
+    // Smooth progress keeps the regular 60s cadence.
+    planner.update_watchdog(WatchdogSnapshot {
+        elapsed_seconds: 10,
+        total_actions: 4,
+        screen_unchanged_seconds: 1,
+        actions_since_visual_change: 1,
+        consecutive_failures: 0,
+        repeated_kind_streak: 1,
+        stall_detected: false,
+    });
+    assert_eq!(
+        planner.state.lock().unwrap().review_at(last),
+        last + Duration::from_secs(60)
+    );
+
+    let mut wait = Box::pin(planner.wait_for_review(last));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+
+    // Stall immediately pulls the review deadline to 5s (which has already elapsed since `last`).
+    planner.update_watchdog(WatchdogSnapshot {
+        elapsed_seconds: 40,
+        total_actions: 10,
+        screen_unchanged_seconds: 30,
+        actions_since_visual_change: 6,
+        consecutive_failures: 3,
+        repeated_kind_streak: 5,
+        stall_detected: true,
+    });
+    timeout(Duration::from_secs(1), wait).await?;
+    assert!(planner.status().contains("Stall detected"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_cli_rotates_thread_at_threshold_and_prepares_ledger_handoff() -> Result<()> {
+    use crate::process::{Worker, command};
+
+    let mut cmd = command("sh");
+    cmd.args([
+        "-eu",
+        "-c",
+        r#"
+            IFS= read -r _
+            echo '{"id":1,"result":{}}'
+            IFS= read -r _
+            IFS= read -r _
+            echo '{"id":2,"result":{"thread":{"id":"thread_before_rotate"}}}'
+            IFS= read -r _ || true
+        "#,
+    ]);
+    let worker = Worker::from_command(cmd)?;
+    let config = PlannerConfig {
+        tools: PlannerTools::Full,
+        thread_rotate_turns: 2,
+        ..Default::default()
+    };
+    let mut slot = Some(Agent::initialize(worker, &config, "Test").await?);
+    assert_eq!(slot.as_ref().unwrap().thread_id(), "thread_before_rotate");
+
+    assert!(!maybe_rotate_agent(&mut slot, config.thread_rotate_turns));
+    slot.as_mut().unwrap().record_turn_for_test(1024);
+    assert!(!maybe_rotate_agent(&mut slot, config.thread_rotate_turns));
+    slot.as_mut().unwrap().record_turn_for_test(1024);
+    assert!(
+        maybe_rotate_agent(&mut slot, config.thread_rotate_turns),
+        "agent should rotate once turns_in_thread reaches thread_rotate_turns"
+    );
+    assert!(slot.is_none(), "old agent thread should be dropped for rebuild");
+
+    // Verify the ledger handoff carried into the fresh thread preserves goal, phase and facts.
+    let mut task = Task::new("Complete multi-step deployment");
+    task.apply_ledger_patch(LedgerPatch {
+        phase: Some("verify_service".into()),
+        completed_add: vec!["Built release binary".into()],
+        facts_add: vec!["Listening on 127.0.0.1:8080".into()],
+        failed_add: vec!["Old restart command".into()],
+        next_check: Some("HTTP 200 on /health".into()),
+        ..Default::default()
+    });
+    let handoff = task.ledger.render_rollover_handoff();
+    assert!(handoff.contains("Complete multi-step deployment"));
+    assert!(handoff.contains("verify_service"));
+    assert!(handoff.contains("Built release binary"));
+    assert!(handoff.contains("Listening on 127.0.0.1:8080"));
+    assert!(handoff.contains("Old restart command"));
+    Ok(())
+}
+
+#[test]
+fn planner_is_paused_or_waiting_reflects_pause_and_ask_user() -> Result<()> {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--prompt",
+        "Audit invoices",
+    ]);
+    let planner = Planner::new(&opts).unwrap();
+    assert!(!planner.is_paused_or_waiting());
+
+    // Pausing flips is_paused_or_waiting() to true.
+    planner.revise(|s| s.paused = true);
+    assert!(planner.is_paused_or_waiting());
+
+    // Resuming restores false.
+    planner.revise(|s| s.paused = false);
+    assert!(!planner.is_paused_or_waiting());
+
+    // AskUser puts task into waiting_for_user -> is_paused_or_waiting() is true.
+    let ask = codex::decode(response("ask_user", "Need invoice ID", "Which invoice?").as_bytes())?;
+    planner.apply(ask, 0, 0)?;
+    assert!(planner.is_paused_or_waiting());
+
+    // User reply clears waiting_for_user.
+    planner.revise(|s| s.task.get_or_insert_default().update("Invoice #42"));
+    assert!(!planner.is_paused_or_waiting());
+    Ok(())
+}
+
+#[test]
+fn instructions_omit_codex_cli_full_tools_for_non_cli_backends() {
+    let config = PlannerConfig {
+        mode: PlannerMode::Continuous,
+        tools: PlannerTools::Full,
+        ..Default::default()
+    };
+
+    let cli_prompt = codex::instructions(&config, true);
+    assert!(
+        cli_prompt.contains("You have live web search, shell"),
+        "CodexCli with Full tools should advertise web search and shell"
+    );
+
+    let non_cli_prompt = codex::instructions(&config, false);
+    assert!(
+        !non_cli_prompt.contains("You have live web search, shell"),
+        "CodexResponses / OpenAiCompat must not advertise Codex CLI live web search/shell"
+    );
+
+    let limited = PlannerConfig {
+        tools: PlannerTools::Limited,
+        ..config
+    };
+    assert!(
+        !codex::instructions(&limited, true).contains("You have live web search, shell"),
+        "Limited tools must not advertise Codex CLI live web search/shell"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn maybe_rotate_agent_zero_disables_turn_rotation() -> Result<()> {
+    use crate::process::{Worker, command};
+
+    let mut cmd = command("sh");
+    cmd.args([
+        "-eu",
+        "-c",
+        r#"
+            IFS= read -r _
+            echo '{"id":1,"result":{}}'
+            IFS= read -r _
+            IFS= read -r _
+            echo '{"id":2,"result":{"thread":{"id":"no_turn_rotate"}}}'
+            IFS= read -r _ || true
+        "#,
+    ]);
+    let worker = Worker::from_command(cmd)?;
+    let config = PlannerConfig {
+        tools: PlannerTools::Full,
+        thread_rotate_turns: 0,
+        ..Default::default()
+    };
+    let mut slot = Some(Agent::initialize(worker, &config, "Test").await?);
+    for _ in 0..25 {
+        slot.as_mut().unwrap().record_turn_for_test(1024);
+    }
+    assert!(
+        !maybe_rotate_agent(&mut slot, 0),
+        "max_turns == 0 must not rotate based on turn count"
+    );
+    assert!(slot.is_some());
+    Ok(())
 }
 
 /// Ages depend on scheduling, so exact comparisons leave them out.

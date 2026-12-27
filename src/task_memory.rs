@@ -635,7 +635,7 @@ impl Store {
             && part["type"] == "input_text"
             && let Some(text) = part["text"].as_str()
         {
-            ensure!(text.len() <= 8192, "New message exceeds 8192 bytes");
+            ensure!(text.len() <= 65536, "New message exceeds 65536 bytes");
             self.draft = Some(text.to_owned());
             session.as_object_mut().unwrap().remove("input");
         }
@@ -650,7 +650,7 @@ impl Store {
             }
         }
         ensure!(
-            serde_json::to_vec(session)?.len() <= 8 << 20,
+            serde_json::to_vec(session)?.len() <= MAX_SNAPSHOT + (4 << 20),
             "Memory offer exceeds size limit"
         );
         Ok(())
@@ -1356,6 +1356,33 @@ mod tests {
         let s = Store::open(&dir, "x")?;
         assert_eq!(s.archive.revision, 0);
         assert!(!s.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn extend_offer_allows_large_messages_up_to_64kib() -> Result<()> {
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
+        s.handle(&first())?;
+        drop(s);
+
+        let mut s = Store::open(&dir, "x")?;
+        let ok_text = "a".repeat(16 * 1024);
+        let mut offer = json!({"input": [{
+            "role": "user",
+            "type": "message",
+            "content": [{"type": "input_text", "text": ok_text}]
+        }]});
+        s.extend_offer(&mut offer)?;
+        assert_eq!(s.draft.as_deref().map(str::len), Some(16 * 1024));
+
+        let too_large = "a".repeat(65537);
+        let mut bad_offer = json!({"input": [{
+            "role": "user",
+            "type": "message",
+            "content": [{"type": "input_text", "text": too_large}]
+        }]});
+        assert!(s.extend_offer(&mut bad_offer).is_err());
         Ok(())
     }
 }

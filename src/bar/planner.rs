@@ -1,4 +1,14 @@
 use super::*;
+use crate::config::PlannerProvider;
+
+fn provider_badge(provider: PlannerProvider) -> &'static str {
+    match provider {
+        PlannerProvider::Auto => "Auto",
+        PlannerProvider::CodexResponses => "Codex Responses",
+        PlannerProvider::CodexCli => "Codex CLI",
+        PlannerProvider::OpenAiCompat => "OpenAI Compat",
+    }
+}
 
 fn review_timing(
     ui: &mut egui::Ui,
@@ -50,17 +60,31 @@ impl BarApp {
             return;
         };
         let p = self.palette;
+        let phase = status.phase.as_deref();
+        let stalled = status.stall_detected;
         let mut edit = false;
         ui.horizontal(|ui| {
             edit = ui
                 .link(RichText::new("Planner").size(12.0).strong().color(p.accent))
                 .on_hover_text("Open the Planner pane")
                 .clicked();
+            if stalled {
+                ui.label(
+                    RichText::new("Stall")
+                        .size(11.0)
+                        .strong()
+                        .color(p.amber),
+                )
+                .on_hover_text("Watchdog detected stalled progress; planner is intervening.");
+            } else if let Some(phase) = phase {
+                ui.label(RichText::new(phase).size(11.0).color(p.muted))
+                    .on_hover_text(format!("Current planner phase: {phase}"));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.planner_pause_button(ui, status.paused);
                 let interval = format!("{} s", status.interval_seconds);
                 let hint = if status.review_on_report {
-                    "Reports can trigger earlier reviews."
+                    "Reports and stalls can trigger earlier reviews."
                 } else {
                     "Reports wait for the scheduled review."
                 };
@@ -78,7 +102,7 @@ impl BarApp {
                     let summary = latest.map_or(&status.text, |message| &message.text);
                     let text = RichText::new(summary.lines().next().unwrap_or_default())
                         .size(12.5)
-                        .color(p.text);
+                        .color(if stalled { p.amber } else { p.text });
                     if status.awaiting_reply {
                         ui.add(egui::Label::new(text).wrap());
                     } else {
@@ -103,7 +127,7 @@ impl BarApp {
     ) {
         let planner = &mut self.state.settings.planner;
         ui.label(
-            RichText::new("A parent Codex model receives your text, reviews shared frames and directs Skydive. Each turn uses additional account quota.")
+            RichText::new("A parent vision model receives your text, maintains the task ledger, reviews shared frames and directs Skydive.")
                 .size(12.5)
                 .color(p.text),
         );
@@ -112,7 +136,7 @@ impl BarApp {
                 *save_immediate = true;
             }
             ui.label(
-                RichText::new("Mode, model, speed and prompt apply on the next connection.")
+                RichText::new("Mode, provider, model, speed and prompt apply on the next connection.")
                     .size(12.0)
                     .color(p.muted),
             );
@@ -142,7 +166,13 @@ impl BarApp {
                 .changed();
         });
         if planner.tools == PlannerTools::Full {
-            ui.label(RichText::new("Local Codex can search the web, change files and run commands without asking. Use only with trusted tasks.").size(12.0).color(p.amber));
+            ui.label(
+                RichText::new(
+                    "Local Codex runs with live web search and shell tools (falls back to Codex Responses if `codex` is not installed).",
+                )
+                .size(12.0)
+                .color(p.muted),
+            );
         }
         *save_immediate |= ui
             .checkbox(
@@ -152,11 +182,79 @@ impl BarApp {
             .on_hover_text("Leave off to start with text only. You can still opt in before connecting. Audio goes to Skydive only.")
             .changed();
         ui.horizontal(|ui| {
+            ui.label(RichText::new("Provider").size(12.0).color(p.muted));
+            for (value, label, tip) in [
+                (
+                    PlannerProvider::Auto,
+                    "Auto",
+                    "Use OpenAI Compat if api_base/models.yaml is set, otherwise Codex CLI (if installed) or Codex Responses.",
+                ),
+                (
+                    PlannerProvider::CodexResponses,
+                    "Responses",
+                    "Stateless ChatGPT Codex Responses API.",
+                ),
+                (
+                    PlannerProvider::CodexCli,
+                    "Codex CLI",
+                    "Local `codex app-server` with automatic thread rotation.",
+                ),
+                (
+                    PlannerProvider::OpenAiCompat,
+                    "OpenAI Compat",
+                    "Any OpenAI-compatible Vision Chat Completions gateway.",
+                ),
+            ] {
+                *save_immediate |= ui
+                    .selectable_value(&mut planner.provider, value, label)
+                    .on_hover_text(tip)
+                    .changed();
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Model").size(12.0).color(p.muted));
             *mark_debounced |= ui
                 .add(TextEdit::singleline(&mut planner.model).desired_width(175.0))
                 .changed();
         });
+        if matches!(
+            planner.provider,
+            PlannerProvider::Auto | PlannerProvider::OpenAiCompat
+        ) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("API base").size(12.0).color(p.muted));
+                let mut api_base = planner.api_base.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut api_base)
+                            .desired_width(220.0)
+                            .hint_text("http://host:port/v1 (optional)"),
+                    )
+                    .changed()
+                {
+                    let trimmed = api_base.trim().to_owned();
+                    planner.api_base = (!trimmed.is_empty()).then_some(trimmed);
+                    *mark_debounced = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("models.yaml").size(12.0).color(p.muted));
+                let mut provider = planner.models_yaml_provider.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut provider)
+                            .desired_width(175.0)
+                            .hint_text("provider name (optional)"),
+                    )
+                    .on_hover_text("Reads openai_url/base_url and api_key from ~/.agents/models.yaml")
+                    .changed()
+                {
+                    let trimmed = provider.trim().to_owned();
+                    planner.models_yaml_provider = (!trimmed.is_empty()).then_some(trimmed);
+                    *mark_debounced = true;
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Effort").size(12.0).color(p.muted));
             *mark_debounced |= ui
@@ -233,6 +331,7 @@ impl BarApp {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Planner").size(14.0).strong().color(p.text));
+                    let provider_label = provider_badge(self.state.settings.planner.provider);
                     if let Some(status) = &self.state.planner_status {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             self.planner_pause_button(ui, status.paused);
@@ -244,28 +343,45 @@ impl BarApp {
                                 true,
                                 ButtonSpec::CHIP,
                             )
-                            .on_hover_text("Model, meta prompt and audio for the next connection")
+                            .on_hover_text("Provider, model, meta prompt and audio for the next connection")
                             .clicked();
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let header = format!("{} · {provider_label}", status.model);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&status.model).size(12.0).color(p.muted),
+                                        RichText::new(&header).size(12.0).color(p.muted),
                                     )
                                     .truncate(),
                                 )
-                                .on_hover_text(&status.model);
+                                .on_hover_text(&header);
                             });
                         });
                     } else {
                         let label = if self.state.live_planner == Some(true) {
-                            "Connecting…"
+                            format!("Connecting… · {provider_label}")
                         } else {
-                            "For the next connection"
+                            format!("For the next connection · {provider_label}")
                         };
                         ui.label(RichText::new(label).size(12.0).color(p.muted));
                     }
                 });
                 if let Some(status) = &self.state.planner_status {
+                    let phase = status.phase.as_deref();
+                    let stalled = status.stall_detected;
+                    if stalled {
+                        ui.label(
+                            RichText::new("Stall detected — planner is replanning at 5 s cadence.")
+                                .size(12.0)
+                                .strong()
+                                .color(p.amber),
+                        );
+                    } else if let Some(phase) = phase {
+                        ui.label(
+                            RichText::new(format!("Phase: {phase}"))
+                                .size(12.0)
+                                .color(p.accent),
+                        );
+                    }
                     if status
                         .activity
                         .as_ref()
@@ -537,6 +653,8 @@ mod tests {
             awaiting_reply: false,
             interval_seconds: 42,
             review_on_report: true,
+            phase: None,
+            stall_detected: false,
         }));
         app.state
             .apply_event(SessionEvent::PlannerActivity(Box::new(

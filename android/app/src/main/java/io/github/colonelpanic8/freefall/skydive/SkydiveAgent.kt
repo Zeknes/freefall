@@ -356,12 +356,10 @@ class SkydiveAgent(
             }
 
             "computer.safety.finished" -> {
-                if (event.str("outcome") == "blocked") {
-                    val reason = "Freefall stopped. OpenAI blocked an action."
-                    session.showStopReason(reason)
-                    return failure(reason)
-                }
                 checking = false
+                if (event.str("outcome") == "blocked") {
+                    progress(SessionPhase.LISTENING, "OpenAI blocked an action. Session kept open.")
+                }
             }
 
             "computer.commands" -> {

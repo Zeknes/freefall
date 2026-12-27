@@ -129,17 +129,25 @@ class SkydiveAgentTest {
         }
 
     @Test
-    fun `safety block stops session and displays stop reason`() =
+    fun `safety block clears checking and keeps session open`() =
         runTest {
+            val updates = mutableListOf<SessionProgress>()
             peer.event("""{"type":"computer.safety.started"}""")
             peer.batch(tap)
             peer.event("""{"type":"computer.safety.finished","outcome":"blocked","explanation":"private"}""")
+            peer.batch(ready("after", """"type":"computer.click","button":"left""""))
             peer.batch(done)
-            val result = agent.run("Tap") {}
-            assertEquals(SessionOutcome.FAILED, result.outcome)
+            val result = agent.run("Tap") { updates += it }
+            assertEquals(SessionOutcome.COMPLETED, result.outcome)
             assertTrue(peer.closed)
-            assertEquals(listOf("Freefall stopped. OpenAI blocked an action."), peer.stopReasons)
-            assertEquals(emptyList<PortalCommand>(), peer.inputs)
+            assertEquals(emptyList<String>(), peer.stopReasons)
+            assertEquals(1, peer.inputs.size)
+            assertEquals(listOf("failed", "succeeded", "succeeded"), peer.statuses())
+            assertTrue(
+                updates.any {
+                    it.phase == SessionPhase.LISTENING && it.statusLine.contains("blocked", ignoreCase = true)
+                },
+            )
         }
 
     @Test

@@ -55,3 +55,62 @@ pub fn instructions(mode: Mode, niri: bool) -> String {
     };
     format!("{device}{correction}")
 }
+
+pub(crate) fn instructions_with_capabilities(
+    mode: Mode,
+    niri: bool,
+    niri_shortcuts: bool,
+    dms_active: bool,
+) -> String {
+    if mode != Mode::Linux || !niri || (!niri_shortcuts && !dms_active) {
+        return instructions(mode, niri);
+    }
+    let mut device = NIRI.to_owned();
+    if niri_shortcuts {
+        device = device.replace(
+            "Keys go to the focused app, so cmd does not trigger window manager shortcuts.",
+            "Listed cmd+... shortcuts below trigger Niri window manager and app actions directly; prefer them over clicking menus.",
+        );
+    }
+    if dms_active {
+        device = device.replace(
+            "Use hotkey spotlight to open the app launcher, type the application name with text, then press enter.",
+            "Use hotkey spotlight to open the DMS (DankMaterialShell) Spotlight/Launcher, type the application name with text, then press enter.",
+        );
+    }
+    format!("{device}{MACOS_OVERRIDE}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn niri_capabilities_instructions_preserve_default_and_apply_enhancements() {
+        assert_eq!(
+            instructions_with_capabilities(Mode::Linux, true, false, false),
+            instructions(Mode::Linux, true)
+        );
+        assert_eq!(
+            instructions_with_capabilities(Mode::Linux, false, true, true),
+            instructions(Mode::Linux, false)
+        );
+
+        let with_shortcuts = instructions_with_capabilities(Mode::Linux, true, true, false);
+        assert!(with_shortcuts.contains(
+            "Listed cmd+... shortcuts below trigger Niri window manager and app actions directly; prefer them over clicking menus."
+        ));
+        assert!(!with_shortcuts.contains("does not trigger window manager shortcuts"));
+        assert!(!with_shortcuts.contains("DankMaterialShell"));
+
+        let with_dms = instructions_with_capabilities(Mode::Linux, true, false, true);
+        assert!(with_dms.contains("DMS (DankMaterialShell) Spotlight/Launcher"));
+        assert!(with_dms.contains("hotkey spotlight"));
+        assert!(with_dms.contains("does not trigger window manager shortcuts"));
+
+        let with_both = instructions_with_capabilities(Mode::Linux, true, true, true);
+        assert!(with_both.contains("Listed cmd+... shortcuts below"));
+        assert!(with_both.contains("DMS (DankMaterialShell) Spotlight/Launcher"));
+        assert!(!with_both.contains("Super"));
+    }
+}

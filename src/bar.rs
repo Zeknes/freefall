@@ -55,6 +55,8 @@ mod accounts;
 mod history;
 #[cfg(target_os = "linux")]
 mod hyprland;
+#[cfg(target_os = "linux")]
+mod niri;
 mod planner;
 mod usage;
 #[cfg(any(windows, test))]
@@ -1112,6 +1114,7 @@ impl SettingsEditor {
                 self.planner.clone(),
                 PlannerConfig::default(),
             ),
+            long_context: base.long_context.clone(),
             rtc_http_proxy: base.rtc_http_proxy.clone(),
             ios_wda_url,
             ios_mjpeg_url,
@@ -5037,6 +5040,29 @@ fn should_emit_bar_input(
     true
 }
 
+#[cfg(target_os = "linux")]
+enum CompositorPlacement {
+    Hyprland(hyprland::PlacementHandle),
+    Niri(niri::PlacementHandle),
+}
+
+#[cfg(target_os = "linux")]
+impl CompositorPlacement {
+    fn hide(&mut self) {
+        match self {
+            Self::Hyprland(handle) => handle.hide(),
+            Self::Niri(handle) => handle.hide(),
+        }
+    }
+
+    fn observe_ui(&mut self, bar_visible: bool, size: Vec2) {
+        match self {
+            Self::Hyprland(handle) => handle.observe_ui(bar_visible, size),
+            Self::Niri(handle) => handle.observe_ui(bar_visible, size),
+        }
+    }
+}
+
 struct BarApp {
     state: BarState,
     palette: Palette,
@@ -5058,7 +5084,7 @@ struct BarApp {
     refused_size: Vec2,
     keep_prompt_focus: bool,
     #[cfg(target_os = "linux")]
-    hyprland_placement: Option<hyprland::PlacementHandle>,
+    compositor_placement: Option<CompositorPlacement>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -5123,7 +5149,7 @@ impl BarApp {
             refused_size: Vec2::ZERO,
             keep_prompt_focus: false,
             #[cfg(target_os = "linux")]
-            hyprland_placement: None,
+            compositor_placement: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -5204,7 +5230,7 @@ impl BarApp {
         self.state.history.close();
         self.state.bar_visible = false;
         #[cfg(target_os = "linux")]
-        if let Some(placement) = &mut self.hyprland_placement {
+        if let Some(placement) = &mut self.compositor_placement {
             placement.hide();
         }
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -5223,7 +5249,7 @@ impl BarApp {
             if !visible {
                 self.flush_settings(ctx);
                 #[cfg(target_os = "linux")]
-                if let Some(placement) = &mut self.hyprland_placement {
+                if let Some(placement) = &mut self.compositor_placement {
                     placement.hide();
                 }
             }
@@ -6511,18 +6537,21 @@ impl BarApp {
             }
 
             if self.state.base_opts.mode == Mode::Linux
-                && self.state.compositor == Compositor::Hyprland
+                && matches!(
+                    self.state.compositor,
+                    Compositor::Hyprland | Compositor::Niri
+                )
             {
                 let shortcuts_btn = toggle_chip(
                     ui,
                     &p,
                     &mut self.state.hyprland_bindings,
-                    "Shortcuts",
+                    "Compositor shortcuts",
                     !session_running,
                     false,
                 )
                 .on_hover_text(
-                    "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
+                    "Share described compositor shortcuts (Hyprland / Niri) in session context (applies on next Connect)",
                 );
                 prefs_changed |= shortcuts_btn.clicked();
             }
@@ -7554,11 +7583,13 @@ impl BarApp {
                     ui,
                     p,
                     &mut s.hyprland_bindings,
-                    "Hyprland shortcuts",
+                    "Compositor shortcuts",
                     true,
                     false,
                 )
-                .on_hover_text("Share described Hyprland Super shortcuts in session context")
+                .on_hover_text(
+                    "Share described compositor shortcuts (Hyprland / Niri) in session context",
+                )
                 .clicked()
             {
                 *save_immediate = true;
@@ -10314,7 +10345,7 @@ impl eframe::App for BarApp {
         self.drain_events(&ctx);
 
         #[cfg(target_os = "linux")]
-        if let Some(placement) = &mut self.hyprland_placement {
+        if let Some(placement) = &mut self.compositor_placement {
             placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
         }
         let now = Instant::now();
@@ -10418,7 +10449,7 @@ impl eframe::App for BarApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "linux")]
         {
-            self.hyprland_placement = None;
+            self.compositor_placement = None;
         }
         #[cfg(windows)]
         self.windows_drag.detach();
@@ -10563,8 +10594,15 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
     #[cfg(target_os = "linux")]
-    let placement = (is_wayland_window_session() && current_compositor() == Compositor::Hyprland)
-        .then(|| hyprland::start(&runtime));
+    let placement = if is_wayland_window_session() {
+        match current_compositor() {
+            Compositor::Hyprland => Some(CompositorPlacement::Hyprland(hyprland::start(&runtime))),
+            Compositor::Niri => Some(CompositorPlacement::Niri(niri::start(&runtime))),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
@@ -10613,7 +10651,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             );
             #[cfg(target_os = "linux")]
             {
-                app.hyprland_placement = placement;
+                app.compositor_placement = placement;
             }
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
@@ -11531,6 +11569,8 @@ mod tests {
             awaiting_reply: false,
             interval_seconds: 15,
             review_on_report: true,
+            phase: None,
+            stall_detected: false,
         }));
         state.apply_event(SessionEvent::PlannerReview(ReviewChange::IntervalSeconds(
             60,

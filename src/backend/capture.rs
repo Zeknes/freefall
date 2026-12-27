@@ -1441,7 +1441,7 @@ pub(crate) enum Source {
     Webos(WebosCapture),
 }
 
-pub(crate) const MAX_BANNER_CHARS: usize = 576;
+pub(crate) const MAX_BANNER_CHARS: usize = 2048;
 
 fn is_bidi_control(c: char) -> bool {
     matches!(

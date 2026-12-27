@@ -411,7 +411,7 @@ internal class AndroidSkydiveSession(
                         }
                     }
                 }
-            var missedFrame = false
+            var missedFrames = 0
             var lastPreviewAt = 0L
             var previewActive = false
             try {
@@ -432,8 +432,9 @@ internal class AndroidSkydiveSession(
                             throw error
                         } catch (error: CaptureRejected) {
                             if (error.secure) throw SkydiveFailure("This app protects its screen from capture.")
-                            if (missedFrame) throw SkydiveFailure("Portal refused two consecutive screen captures.")
-                            missedFrame = true
+                            if (++missedFrames >= MAX_CONSECUTIVE_CAPTURE_FAILURES) {
+                                throw SkydiveFailure("Portal refused $MAX_CONSECUTIVE_CAPTURE_FAILURES consecutive screen captures.")
+                            }
                             frameFor = null
                             delay(400)
                             continue
@@ -446,7 +447,7 @@ internal class AndroidSkydiveSession(
                             route.report(detail)
                             throw SkydiveFailure("${route.name} stopped providing screen frames." + if (television) " $detail" else "")
                         }
-                    missedFrame = false
+                    missedFrames = 0
                     frame.use {
                         currentCoroutineContext().ensureActive()
                         checkScreen()
@@ -780,6 +781,7 @@ internal class AndroidSkydiveSession(
 
     private companion object {
         const val PREVIEW_INTERVAL_MS = 140L
+        const val MAX_CONSECUTIVE_CAPTURE_FAILURES = 8
     }
 }
 

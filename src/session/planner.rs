@@ -8,23 +8,116 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{Packet, PlannerStatus, Session, SessionEvent, marker_text};
+use super::{
+    Packet, PlannerStatus, Session, SessionEvent,
+    ledger::{LedgerPatch, TaskLedger, WatchdogSnapshot},
+    marker_text,
+};
 use crate::{
-    config::{PLANNER_INTERVAL, PlannerConfig, PlannerMode, PlannerTools, ReviewChange},
-    options::Options,
+    config::{
+        PLANNER_INTERVAL, PlannerConfig, PlannerMode, PlannerProvider, PlannerTools, ReviewChange,
+    },
+    options::{Options, executable},
     protocol,
 };
 
 mod codex;
+mod openai_compat;
 mod task;
 pub use codex::agent::prepare_planner;
-use codex::{Call, Codex, Tool, agent::Agent};
+use codex::{
+    Call, Codex, Tool,
+    agent::{Agent, MAX_THREAD_IMAGE_BYTES},
+};
+use openai_compat::{OpenAiCompat, resize_planner_jpeg};
 use task::{Dispatch, Task};
 
 const HOLD: &str = "[Planner] Hold. Stop work, release held inputs and wait for a new directive.";
-const MAX_CONTINUOUS_REVIEW_FAILURES: u32 = 3;
+const MAX_CONTINUOUS_REVIEW_FAILURES: u32 = 6;
+const FULL_CODEX_DEFAULT_TIMEOUT_SECONDS: u64 = 180;
 const QUIET_GRACE: Duration = Duration::from_secs(2);
 const QUIET_TICK: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResolvedProvider {
+    CodexResponses,
+    CodexCli,
+    OpenAiCompat,
+}
+
+impl ResolvedProvider {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CodexResponses => "codex_responses",
+            Self::CodexCli => "codex_cli",
+            Self::OpenAiCompat => "openai_compat",
+        }
+    }
+}
+
+pub(super) fn resolve_provider_with(
+    config: &PlannerConfig,
+    has_codex_bin: bool,
+) -> (ResolvedProvider, Option<&'static str>) {
+    match config.provider {
+        PlannerProvider::OpenAiCompat => (ResolvedProvider::OpenAiCompat, None),
+        PlannerProvider::CodexResponses => (ResolvedProvider::CodexResponses, None),
+        PlannerProvider::CodexCli => {
+            if has_codex_bin {
+                (ResolvedProvider::CodexCli, None)
+            } else {
+                (
+                    ResolvedProvider::CodexResponses,
+                    Some(
+                        "Local `codex` binary not found; falling back to stateless Codex Responses API.",
+                    ),
+                )
+            }
+        }
+        PlannerProvider::Auto => {
+            let has_openai_compat = config
+                .api_base
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || config
+                    .models_yaml_provider
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if has_openai_compat {
+                (ResolvedProvider::OpenAiCompat, None)
+            } else if config.tools == PlannerTools::Full {
+                if has_codex_bin {
+                    (ResolvedProvider::CodexCli, None)
+                } else {
+                    (
+                        ResolvedProvider::CodexResponses,
+                        Some(
+                            "Local `codex` binary not found; falling back from Full Codex CLI to stateless Codex Responses API.",
+                        ),
+                    )
+                }
+            } else {
+                (ResolvedProvider::CodexResponses, None)
+            }
+        }
+    }
+}
+
+fn maybe_rotate_agent(agent: &mut Option<Agent>, max_turns: u32) -> bool {
+    if agent
+        .as_ref()
+        .is_some_and(|a| a.should_rotate(max_turns, MAX_THREAD_IMAGE_BYTES))
+    {
+        *agent = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn resolve_provider(config: &PlannerConfig) -> (ResolvedProvider, Option<&'static str>) {
+    resolve_provider_with(config, executable("codex").is_some())
+}
 
 #[derive(Default)]
 struct State {
@@ -35,6 +128,10 @@ struct State {
     checking_safety: bool,
     confirming: bool,
     urgent: bool,
+    /// Incremented only on true goal/session/config resets (not safety or confirmation pauses).
+    goal_generation: u64,
+    prev_review_jpeg: Option<Vec<u8>>,
+    fallback_logged: bool,
     requested: Option<oneshot::Sender<(u64, Vec<u8>)>>,
 }
 
@@ -44,6 +141,13 @@ impl State {
             return last;
         }
         let mut seconds = self.config.interval_seconds;
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|t| t.progress.watchdog.stall_detected)
+        {
+            seconds = seconds.min(*PLANNER_INTERVAL.start());
+        }
         if self.config.review_on_report
             && self
                 .task
@@ -73,7 +177,7 @@ impl State {
     fn review_summary(&self) -> String {
         let seconds = self.config.interval_seconds;
         if self.config.review_on_report && seconds > *PLANNER_INTERVAL.start() {
-            format!("Reviews every {seconds}s, as early as 5s on reports.")
+            format!("Reviews every {seconds}s, as early as 5s on reports or stalls.")
         } else {
             format!("Reviews every {seconds}s. Reports wait for the next review.")
         }
@@ -100,6 +204,7 @@ impl State {
 
 pub(super) struct Planner {
     model: Codex,
+    openai_compat: OpenAiCompat,
     state: Mutex<State>,
     changed: Notify,
     reschedule: Notify,
@@ -127,14 +232,12 @@ impl Planner {
             session_notes: opts.session_context().unwrap_or_default().to_owned(),
             ..Default::default()
         };
-        if !opts.prompt().trim().is_empty() {
-            state.task = Some(Task {
-                goal: opts.prompt().trim().to_owned(),
-                ..Task::default()
-            });
+        if !opts.rollover_resuming() && !opts.prompt().trim().is_empty() {
+            state.task = Some(Task::new(opts.prompt()));
         }
         Some(Self {
             model: Codex::default(),
+            openai_compat: OpenAiCompat::new(),
             state: Mutex::new(state),
             changed: Notify::new(),
             reschedule: Notify::new(),
@@ -159,13 +262,14 @@ impl Planner {
         if held {
             self.release.notify_one();
         }
+        state.goal_generation = state.goal_generation.wrapping_add(1);
+        state.prev_review_jpeg = None;
         state.urgent = true;
         self.changed.notify_one();
         held
     }
 
-    fn status(&self) -> String {
-        let state = self.state.lock().unwrap();
+    fn status_text(state: &State) -> String {
         if state.paused {
             if state.task.is_some() {
                 return "Paused. Goal and updates queued. Type /planner resume to continue.".into();
@@ -178,7 +282,7 @@ impl Planner {
         if let Some(question) = &task.waiting_for_user {
             return question.clone();
         }
-        match &task.directive {
+        let mut base = match &task.directive {
             Some(d) if let Some(queue) = &task.queue => {
                 let receipt = if queue.accepted {
                     "received"
@@ -193,7 +297,76 @@ impl Planner {
             Some(d) if d.accepted => format!("Active directive — {}", d.text),
             Some(d) => format!("Waiting for Skydive to accept — {}", d.text),
             None => "Planning. Skydive is on hold.".into(),
+        };
+        if !task.ledger.phase.trim().is_empty() {
+            base.push_str(&format!(" · Phase: {}", task.ledger.phase.trim()));
         }
+        if task.progress.watchdog.stall_detected {
+            base.push_str(" · Stall detected");
+        }
+        base
+    }
+
+    pub(super) fn status(&self) -> String {
+        Self::status_text(&self.state.lock().unwrap())
+    }
+
+    fn status_from_state(state: &State, message: &str) -> PlannerStatus {
+        let phase = state.task.as_ref().and_then(|t| {
+            let p = t.ledger.phase.trim();
+            (!p.is_empty()).then(|| p.to_owned())
+        });
+        let stall_detected = state
+            .task
+            .as_ref()
+            .is_some_and(|t| t.progress.watchdog.stall_detected);
+        PlannerStatus {
+            model: state.config.model.clone(),
+            activity: state.task.as_ref().map(Task::activity),
+            text: marker_text(message),
+            paused: state.paused,
+            interval_seconds: state.config.interval_seconds,
+            review_on_report: state.config.review_on_report,
+            awaiting_reply: !state.paused
+                && state
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| t.waiting_for_user.is_some()),
+            phase,
+            stall_detected,
+        }
+    }
+
+    pub(super) fn current_status(&self) -> PlannerStatus {
+        let state = self.state.lock().unwrap();
+        let message = Self::status_text(&state);
+        Self::status_from_state(&state, &message)
+    }
+
+    pub(crate) fn is_paused_or_waiting(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.paused
+            || state
+                .task
+                .as_ref()
+                .is_some_and(|t| t.waiting_for_user.is_some())
+    }
+
+    pub(crate) fn reset_task(&self, new_goal: Option<&str>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let held = state.task.as_mut().is_some_and(Task::hold);
+        state.task = new_goal
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(Task::new);
+        if held {
+            self.release.notify_one();
+        }
+        state.goal_generation = state.goal_generation.wrapping_add(1);
+        state.prev_review_jpeg = None;
+        state.urgent = state.task.is_some();
+        self.changed.notify_one();
+        held
     }
 
     pub(super) fn accepted(&self, event_id: &str) -> bool {
@@ -222,14 +395,32 @@ impl Planner {
         self.changed.notify_one();
     }
 
-    pub(super) fn safety_finished(&self, blocked: bool) {
+    pub(crate) fn safety_finished_with_detail(&self, blocked: bool, explanation: Option<&str>) {
         let mut state = self.state.lock().unwrap();
         state.checking_safety = false;
         if blocked {
-            state.task = None;
-            self.release.notify_one();
+            let detail = explanation
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Safety check blocked the last action; choose an alternative approach.");
+            if let Some(task) = &mut state.task {
+                let note = format!("[To Planner] Safety check blocked last action: {detail}");
+                task.progress.observe(&note, false);
+                task.apply_ledger_patch(LedgerPatch {
+                    failed_add: vec![format!("Safety block: {detail}")],
+                    ..Default::default()
+                });
+                task.flush_progress_milestones();
+            }
+            state.urgent = true;
+            self.reschedule.notify_one();
         }
         self.changed.notify_one();
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn safety_finished(&self, blocked: bool) {
+        self.safety_finished_with_detail(blocked, None);
     }
 
     pub(super) fn confirmation_started(&self) {
@@ -243,12 +434,54 @@ impl Planner {
         self.changed.notify_one();
     }
 
+    pub(crate) fn update_watchdog(&self, snapshot: WatchdogSnapshot) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if let Some(task) = &mut state.task {
+            let stall_changed = task.progress.watchdog.stall_detected != snapshot.stall_detected;
+            task.progress.watchdog = snapshot;
+            if snapshot.stall_detected {
+                self.reschedule.notify_one();
+            }
+            return stall_changed;
+        }
+        false
+    }
+
+    pub(crate) fn export_ledger(&self) -> Option<TaskLedger> {
+        let state = self.state.lock().unwrap();
+        let task = state.task.as_ref()?;
+        if !task.ledger.is_empty() {
+            Some(task.ledger.clone())
+        } else if !task.goal.trim().is_empty() {
+            Some(TaskLedger::new(task.goal.trim()))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn restore_ledger(&self, ledger: TaskLedger) {
+        if ledger.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let task = state.task.get_or_insert_default();
+        if !ledger.goal.trim().is_empty() {
+            task.goal = ledger.goal.clone();
+        }
+        task.ledger = ledger;
+        state.goal_generation = state.goal_generation.wrapping_add(1);
+        state.prev_review_jpeg = None;
+        state.urgent = true;
+        self.changed.notify_one();
+    }
+
     pub(super) fn label(&self, text: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = &mut state.task
             && task.directive.as_ref().is_some_and(|d| d.accepted)
             && task.progress.observe(text, false)
         {
+            task.flush_progress_milestones();
             self.reschedule.notify_one();
             return true;
         }
@@ -265,6 +498,7 @@ impl Planner {
         let mut state = self.state.lock().unwrap();
         if matches!(kind, "computer.stop" | "computer.hangup") {
             state.paused = true;
+            state.goal_generation = state.goal_generation.wrapping_add(1);
             self.changed.notify_one();
         } else if let Some(task) = &mut state.task
             && task
@@ -273,6 +507,7 @@ impl Planner {
                 .is_some_and(|d| Some(d.event_id.as_str()) == directive)
             && task.progress.command(kind, succeeded, reply)
         {
+            task.flush_progress_milestones();
             self.reschedule.notify_one();
             return true;
         }
@@ -293,29 +528,53 @@ impl Planner {
     pub(super) async fn run(&self, session: &Session<'_>) -> Result<()> {
         session.ready.subscribe().wait_for(|ready| *ready).await?;
         {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            let (resolved, fallback_notice) = resolve_provider(&state.config);
             session.planner_log(&format!(
-                "{} · {} Use /planner interval 30, /planner reports on|off, /planner status, pause or resume.",
-                state.config.model, state.review_summary()
+                "{} ({}) · {} Use /planner interval 30, /planner reports on|off, /planner status, pause or resume.",
+                state.config.model,
+                resolved.label(),
+                state.review_summary()
             ));
-            if state.config.tools == PlannerTools::Full {
+            if let Some(notice) = fallback_notice {
+                state.fallback_logged = true;
+                session.planner_log(notice);
+            } else if resolved == ResolvedProvider::CodexCli
+                && state.config.tools == PlannerTools::Full
+            {
                 session.planner_log("Full access · Local Codex can search the web and run unrestricted commands without approval.");
             }
         }
         session.planner_notice(&self.status()).await?;
         let mut last_review = None;
-        let mut agent = None;
+        let mut agent: Option<Agent> = None;
+        let mut agent_generation = self.state.lock().unwrap().goal_generation;
         let mut consecutive_failures: u32 = 0;
         loop {
-            let active = self.state.lock().unwrap().active();
-            if !active {
+            let (active, drop_agent, current_gen) = {
+                let state = self.state.lock().unwrap();
+                let active = state.active();
+                let should_drop = state.paused
+                    || state.task.is_none()
+                    || state.goal_generation != agent_generation;
+                (active, should_drop, state.goal_generation)
+            };
+            if drop_agent {
                 agent = None;
+                agent_generation = current_gen;
+                consecutive_failures = 0;
+            } else if !active {
                 consecutive_failures = 0;
             }
             tokio::select! {
                 biased;
                 _ = self.changed.notified() => {
-                    agent = None;
+                    let next_gen = self.state.lock().unwrap().goal_generation;
+                    // Only reset the local Codex thread on genuine goal/config changes or if a stdio turn was interrupted mid-flight.
+                    if next_gen != agent_generation || agent.as_ref().is_some_and(Agent::is_busy) {
+                        agent = None;
+                        agent_generation = next_gen;
+                    }
                     consecutive_failures = 0;
                 }
                 result = self.review(session, &mut last_review, &mut agent), if active => {
@@ -346,7 +605,7 @@ impl Planner {
         }
     }
 
-    // Reports and timing changes can move the deadline without canceling an in-flight turn.
+    // Reports, stalls and timing changes can move the deadline without canceling an in-flight turn.
     async fn wait_for_review(&self, last: Instant) {
         loop {
             let deadline = self.state.lock().unwrap().review_at(last);
@@ -379,31 +638,61 @@ impl Planner {
         if session.freshness.fresh_epoch() != Some(epoch) {
             return Ok(());
         }
-        let (context, exchange, reports, blocking_reports, config) = {
-            let mut state = self.state.lock().unwrap();
+        let mut rotated_notice = false;
+        let mut fallback_log: Option<&'static str> = None;
+        let (context, exchange, reports, blocking_reports, config, resolved, prev_jpeg) = {
+            let mut state_guard = self.state.lock().unwrap();
+            let state = &mut *state_guard;
             // The interval may have been lengthened while waiting for this frame.
             if last_review.is_some_and(|last| state.review_at(last) > Instant::now()) {
                 return Ok(());
             }
+            let (resolved, fallback) = resolve_provider(&state.config);
+            if let Some(msg) = fallback
+                && !state.fallback_logged
+            {
+                state.fallback_logged = true;
+                fallback_log = Some(msg);
+            }
+            if resolved == ResolvedProvider::CodexCli
+                && maybe_rotate_agent(agent, state.config.thread_rotate_turns)
+            {
+                rotated_notice = true;
+            }
             state.urgent = false;
-            let Some(task) = &state.task else {
+            let Some(task) = &mut state.task else {
                 return Ok(());
             };
+            task.flush_progress_milestones();
             let mut context = json!({
                 "platform":session.opts.mode,
                 "session_context":session.opts.context(),
                 "session_notes":state.session_notes,
                 "elapsed_seconds":session.start.elapsed().as_secs(),
-                "task":task
+                "task":&*task
             });
-            // The local agent retains its first turn. Limited reviews are stateless.
+            // Stateless providers and fresh/rotated Codex CLI threads receive the brief and full ledger handoff.
             let brief = state.config.brief.trim();
-            if !brief.is_empty() && (state.config.tools == PlannerTools::Limited || agent.is_none())
-            {
+            if !brief.is_empty() && (resolved != ResolvedProvider::CodexCli || agent.is_none()) {
                 context["planner_brief"] = json!(brief);
+            }
+            if (rotated_notice || (resolved == ResolvedProvider::CodexCli && agent.is_none()))
+                && !task.ledger.is_empty()
+            {
+                context["rollover_handoff"] = json!(task.ledger.render_rollover_handoff());
             }
             if state.config.mode == PlannerMode::Continuous {
                 context["input_idle_seconds"] = json!(task.progress.input_idle_seconds());
+            }
+            if session.opts.has_local_actions() {
+                let local_actions: Vec<String> = session
+                    .opts
+                    .actions
+                    .entries()
+                    .iter()
+                    .map(|(name, action)| format!("@ff {name} = {}", action.description))
+                    .collect();
+                context["local_actions"] = json!(local_actions);
             }
             (
                 context,
@@ -411,21 +700,46 @@ impl Planner {
                 task.progress.new_reports,
                 task.progress.blocking_reports,
                 state.config.clone(),
+                resolved,
+                state.prev_review_jpeg.clone(),
             )
         };
+        if let Some(msg) = fallback_log {
+            session.planner_log(msg);
+        }
+        if rotated_notice {
+            session.planner_log("Rotated local Codex thread with full task ledger handoff.");
+        }
         let started = Instant::now();
         *last_review = Some(started);
-        let call = match config.tools {
-            PlannerTools::Limited => {
+        let stateless_timeout = Duration::from_secs(config.timeout_seconds);
+        let full_timeout = Duration::from_secs(
+            if config.timeout_seconds == PlannerConfig::default().timeout_seconds {
+                FULL_CODEX_DEFAULT_TIMEOUT_SECONDS
+            } else {
+                config.timeout_seconds
+            },
+        );
+        let call = match resolved {
+            ResolvedProvider::OpenAiCompat => {
                 timeout(
-                    Duration::from_secs(25),
-                    self.model.review(&config, &context, exchange, &jpeg),
+                    stateless_timeout,
+                    self.openai_compat
+                        .review(&config, &context, &jpeg, prev_jpeg.as_deref()),
                 )
                 .await
             }
-            PlannerTools::Full => {
+            ResolvedProvider::CodexResponses => {
                 timeout(
-                    Duration::from_secs(90),
+                    stateless_timeout,
+                    self.model
+                        .review(&config, &context, exchange, &jpeg, prev_jpeg.as_deref()),
+                )
+                .await
+            }
+            ResolvedProvider::CodexCli => {
+                timeout(
+                    full_timeout,
                     Agent::review(agent, &config, &context, &jpeg, session.trace),
                 )
                 .await
@@ -436,18 +750,26 @@ impl Planner {
         if session.freshness.fresh_epoch() != Some(epoch) {
             return Ok(());
         }
+        if !jpeg.is_empty() {
+            let cached = resize_planner_jpeg(&jpeg, config.max_image_width.max(320).min(768), 65);
+            self.state.lock().unwrap().prev_review_jpeg = Some(cached);
+        }
         let mut review = json!({
-            "type":"planner.review", "mode":config.mode, "tools":config.tools, "tool":call.tool,
+            "type":"planner.review", "mode":config.mode, "tools":config.tools,
+            "provider":resolved.label(), "tool":call.tool,
             "model":config.model,
             "reasoning_effort":config.reasoning_effort,
             "service_tier":config.request_service_tier(),
             "elapsed_ms":started.elapsed().as_millis(), "memory":call.memory,
             "text":call.text, "queue":call.queue,
+            "ledger_patch":call.ledger_patch,
             "directive_number":context["task"]["progress"]["directive_number"],
             "input_idle_seconds":context["input_idle_seconds"],
         });
         let waiting = call.tool == Tool::WaitForUpdate;
+        let finished = call.tool == Tool::FinishTask;
         let outcome = self.apply(call, reports, blocking_reports)?;
+        let applied = outcome.discarded_reason.is_none();
         review["sent_event_id"] = json!(outcome.event.as_ref().map(|e| &e["event_id"]));
         review["applied"] = json!(outcome.notice.is_some() || waiting);
         if let Some(reason) = outcome.discarded_reason {
@@ -457,10 +779,23 @@ impl Planner {
         if outcome.release {
             self.release.notify_one();
         }
+        let had_event = outcome.event.is_some();
         if let Some(event) = outcome.event {
             session.send_event(permit, event);
         } else {
             drop(permit);
+        }
+        if applied {
+            if finished {
+                *session.ledger.lock().unwrap() = TaskLedger::default();
+                session.watchdog.lock().unwrap().deactivate();
+            } else if had_event {
+                session
+                    .watchdog
+                    .lock()
+                    .unwrap()
+                    .on_planner_intervention(std::time::Instant::now());
+            }
         }
         if let Some(message) = outcome.notice {
             session.planner_notice(&message).await?;
@@ -484,15 +819,26 @@ impl Planner {
             state.urgent = true;
             return Ok(out);
         }
+        // Apply incremental ledger patch before dispatch so outgoing directives carry the latest phase anchor.
+        let pending_patch = call.ledger_patch.take();
         let result = match call.tool {
             Tool::SetDirective | Tool::SetPlan | Tool::UpdateQueue | Tool::MessageSkydive => {
+                if let Some(patch) = pending_patch {
+                    task.apply_ledger_patch(patch);
+                }
                 out.dispatch(mode, task, &call)?
             }
             Tool::WaitForUpdate => {
                 ensure!(task.directive.is_some(), "Cannot wait without a directive");
+                if let Some(patch) = pending_patch {
+                    task.apply_ledger_patch(patch);
+                }
                 "Kept the current directive."
             }
             Tool::AskUser | Tool::FinishTask => {
+                if let Some(patch) = pending_patch {
+                    task.apply_ledger_patch(patch);
+                }
                 out.release = task.hold();
                 if out.release {
                     out.event = Some(protocol::text_event(HOLD));
@@ -500,6 +846,7 @@ impl Planner {
                 if call.tool == Tool::FinishTask {
                     out.notice = Some(format!("Finished — {}", call.text));
                     state.task = None;
+                    state.prev_review_jpeg = None;
                     return Ok(out);
                 }
                 task.waiting_for_user = Some(call.text.clone());
@@ -593,12 +940,23 @@ impl Outcome {
         };
         // The operator can resume from this event even if it stopped after a long wait.
         let message = marker_text(&message);
-        let event = if call.tool == Tool::UpdateQueue {
-            let orders = &task.directive.as_ref().unwrap().text;
-            protocol::text_event(&format!("[Planner] Directive: {orders} {message}"))
+        let anchor = if call.tool != Tool::MessageSkydive && !task.ledger.is_empty() {
+            let prefix = marker_text(&task.ledger.compact_goal_prefix());
+            (!prefix.is_empty()).then_some(prefix)
         } else {
-            protocol::text_event(&format!("[Planner] {message}"))
+            None
         };
+        let base_event_text = if call.tool == Tool::UpdateQueue {
+            let orders = &task.directive.as_ref().unwrap().text;
+            format!("[Planner] Directive: {orders} {message}")
+        } else {
+            format!("[Planner] {message}")
+        };
+        let full_event_text = match anchor {
+            Some(prefix) => format!("{base_event_text} [{prefix}]"),
+            None => base_event_text,
+        };
+        let event = protocol::text_event(&full_event_text);
         if matches!(call.tool, Tool::SetDirective | Tool::SetPlan) {
             self.release = task.hold();
             task.progress.directive_number += 1;
@@ -624,7 +982,7 @@ impl Session<'_> {
         self.planner.as_ref().map(|p| p.model.client.clone())
     }
 
-    fn planner_log(&self, message: &str) {
+    pub(super) fn planner_log(&self, message: &str) {
         let message = format!("[PLANNER] {}", marker_text(message));
         self.notify(SessionEvent::Log(message.clone()));
         if self.opts.ui {
@@ -661,22 +1019,7 @@ impl Session<'_> {
         let Some(planner) = &self.planner else {
             return Ok(());
         };
-        let status = {
-            let state = planner.state.lock().unwrap();
-            PlannerStatus {
-                model: state.config.model.clone(),
-                activity: state.task.as_ref().map(Task::activity),
-                text: marker_text(message),
-                paused: state.paused,
-                interval_seconds: state.config.interval_seconds,
-                review_on_report: state.config.review_on_report,
-                awaiting_reply: !state.paused
-                    && state
-                        .task
-                        .as_ref()
-                        .is_some_and(|t| t.waiting_for_user.is_some()),
-            }
-        };
+        let status = Planner::status_from_state(&planner.state.lock().unwrap(), message);
         self.notify(SessionEvent::Planner(status.clone()));
         if self.opts.ui {
             self.send(json!({"kind":"planner","status":status})).await?;
@@ -686,7 +1029,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn hold_if_needed(&self, held: bool) -> Result<()> {
+    pub(super) async fn hold_if_needed(&self, held: bool) -> Result<()> {
         if held {
             self.confirm.resolve(None, false);
             self.event(protocol::text_event(HOLD)).await?;
@@ -695,6 +1038,7 @@ impl Session<'_> {
     }
 
     pub(super) async fn update_session_context(&self, notes: &str) -> Result<()> {
+        *self.runtime_session_context.lock().unwrap() = Some(notes.to_owned());
         if let Some(planner) = &self.planner {
             let held = planner.revise(|s| s.session_notes = notes.to_owned());
             self.hold_if_needed(held).await?;
@@ -714,6 +1058,14 @@ impl Session<'_> {
             if let Err(error) = state.config.apply_review_change(change) {
                 self.planner_log(&error.to_string());
                 return Ok(());
+            }
+            match change {
+                ReviewChange::IntervalSeconds(seconds) => {
+                    *self.runtime_planner_interval.lock().unwrap() = Some(seconds);
+                }
+                ReviewChange::ReviewOnReport(enabled) => {
+                    *self.runtime_planner_review_on_report.lock().unwrap() = Some(enabled);
+                }
             }
             planner.reschedule.notify_one();
             state.review_summary()

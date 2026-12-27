@@ -4,10 +4,26 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::session::{PlannerActivity, PlannerMessage, PlannerReport};
+use crate::session::{
+    PlannerActivity, PlannerMessage, PlannerReport,
+    ledger::{LedgerPatch, TaskLedger, WatchdogSnapshot},
+};
+
+const MAX_RECENT_ITEMS: usize = 16;
+const MAX_ARCHIVED_SUMMARY: usize = 24;
+const MAX_REPORT_CHARS: usize = 1024;
+const MAX_REPLY_CHARS: usize = 1024;
+const MAX_LABEL_CHARS: usize = 512;
 
 fn age<S: Serializer>(since: &Instant, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_u64(since.elapsed().as_secs())
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
 }
 
 #[derive(Serialize)]
@@ -36,6 +52,8 @@ pub(super) struct Task {
     pub goal: String,
     pub updates: VecDeque<String>,
     pub memory: String,
+    #[serde(skip_serializing_if = "TaskLedger::is_empty")]
+    pub ledger: TaskLedger,
     pub directive: Option<Dispatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<Dispatch>,
@@ -47,6 +65,21 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub fn new(goal: impl Into<String>) -> Self {
+        let goal = goal.into();
+        let trimmed = goal.trim().to_owned();
+        let ledger = if trimmed.is_empty() {
+            TaskLedger::default()
+        } else {
+            TaskLedger::new(&trimmed)
+        };
+        Self {
+            goal: trimmed,
+            ledger,
+            ..Self::default()
+        }
+    }
+
     pub fn activity(&self) -> Box<PlannerActivity> {
         let preview = |text: &String| match text.char_indices().nth(1024) {
             Some((end, _)) => format!("{}…", &text[..end]),
@@ -79,10 +112,38 @@ impl Task {
 
     pub fn update(&mut self, text: &str) {
         self.waiting_for_user = None;
+        let trimmed = text.trim();
         if self.goal.is_empty() {
             self.goal = text.to_owned();
+            if self.ledger.is_empty() && !trimmed.is_empty() {
+                self.ledger = TaskLedger::new(trimmed);
+            }
         } else {
-            push(&mut self.updates, text.to_owned());
+            if let Some(evicted) = push_bounded(&mut self.updates, text.to_owned(), MAX_RECENT_ITEMS)
+            {
+                let summary = format!("Earlier user update: {}", truncate_chars(&evicted, 180));
+                self.ledger.record_milestone(&summary);
+                self.progress.archive_line(summary);
+            }
+            if !trimmed.is_empty() {
+                self.ledger.add_constraint(trimmed);
+            }
+        }
+    }
+
+    pub fn apply_ledger_patch(&mut self, patch: LedgerPatch) {
+        if self.ledger.is_empty() && !self.goal.trim().is_empty() {
+            self.ledger = TaskLedger::new(self.goal.trim());
+        }
+        self.ledger.apply_patch(patch);
+    }
+
+    pub fn flush_progress_milestones(&mut self) {
+        if self.ledger.is_empty() && !self.goal.trim().is_empty() {
+            self.ledger = TaskLedger::new(self.goal.trim());
+        }
+        for entry in self.progress.drain_pending_milestones() {
+            self.ledger.record_milestone(entry);
         }
     }
 
@@ -120,11 +181,14 @@ impl Task {
     }
 }
 
-fn push<T>(queue: &mut VecDeque<T>, value: T) {
-    if queue.len() == 16 {
-        queue.pop_front();
-    }
+fn push_bounded<T>(queue: &mut VecDeque<T>, value: T, max: usize) -> Option<T> {
+    let evicted = if queue.len() >= max {
+        queue.pop_front()
+    } else {
+        None
+    };
     queue.push_back(value);
+    evicted
 }
 
 #[derive(Default, Serialize)]
@@ -137,9 +201,14 @@ pub(super) struct Progress {
     recent_actions: VecDeque<Action>,
     observations: VecDeque<Observation>,
     reports: VecDeque<Report>,
+    #[serde(skip_serializing_if = "VecDeque::is_empty")]
+    archived_summary: VecDeque<String>,
+    pub watchdog: WatchdogSnapshot,
     pub new_reports: u64,
     #[serde(skip)]
     pub blocking_reports: u64,
+    #[serde(skip)]
+    pending_milestones: Vec<String>,
     #[serde(skip)]
     idle_from: Option<Instant>,
     /// Last sign of work of any kind. Unlike `idle_from`, movement and reports count.
@@ -208,6 +277,20 @@ impl Progress {
         self.quiet_from = Some(Instant::now());
     }
 
+    fn archive_line(&mut self, line: String) {
+        if line.trim().is_empty() {
+            return;
+        }
+        if self.archived_summary.back().is_some_and(|last| last == &line) {
+            return;
+        }
+        push_bounded(&mut self.archived_summary, line, MAX_ARCHIVED_SUMMARY);
+    }
+
+    fn drain_pending_milestones(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_milestones)
+    }
+
     #[cfg(test)]
     pub fn quiet_for(&mut self, time: std::time::Duration) {
         self.quiet_from = Some(Instant::now() - time);
@@ -223,7 +306,7 @@ impl Progress {
             let report = Report {
                 directive_number: self.directive_number,
                 queue_number: self.queue_number,
-                text: report.trim().chars().take(512).collect(),
+                text: report.trim().chars().take(MAX_REPORT_CHARS).collect(),
                 received_at: Instant::now(),
             };
             if report.text.is_empty()
@@ -238,17 +321,33 @@ impl Progress {
             if is_blocking_report(&report.text) {
                 self.blocking_reports += 1;
             }
-            push(&mut self.reports, report);
+            if let Some(evicted) = push_bounded(&mut self.reports, report, MAX_RECENT_ITEMS) {
+                let folded = format!(
+                    "Report #{}: {}",
+                    evicted.directive_number,
+                    truncate_chars(&evicted.text, 160)
+                );
+                self.archive_line(folded.clone());
+                self.pending_milestones.push(folded);
+            }
             self.new_reports += 1;
             return true;
         }
         let observation = if reply {
-            Observation::Reply(text.chars().take(512).collect())
+            Observation::Reply(text.chars().take(MAX_REPLY_CHARS).collect())
         } else {
-            Observation::Label(text.chars().take(256).collect())
+            Observation::Label(text.chars().take(MAX_LABEL_CHARS).collect())
         };
-        if self.observations.back() != Some(&observation) {
-            push(&mut self.observations, observation);
+        if self.observations.back() != Some(&observation)
+            && let Some(evicted) =
+                push_bounded(&mut self.observations, observation, MAX_RECENT_ITEMS)
+        {
+            let folded = match evicted {
+                Observation::Label(s) => format!("Earlier status: {}", truncate_chars(&s, 140)),
+                Observation::Reply(s) => format!("Earlier reply: {}", truncate_chars(&s, 140)),
+            };
+            self.archive_line(folded.clone());
+            self.pending_milestones.push(folded);
         }
         false
     }
@@ -262,21 +361,30 @@ impl Progress {
             if matches!(
                 kind,
                 "computer.click"
+                    | "computer.double_click"
+                    | "computer.right_click"
+                    | "computer.middle_click"
+                    | "computer.triple_click"
                     | "computer.drag"
                     | "computer.scroll"
                     | "computer.press"
                     | "computer.hotkey"
                     | "computer.hold"
                     | "computer.text"
+                    | "computer.action"
             ) {
                 self.idle_from = Some(Instant::now());
             }
         } else {
             self.failed += 1;
         }
-        // Never include typed text, key names, coordinates or local action arguments.
+        // Keep concise semantic action categories without leaking typed text or raw arguments.
         let kind = match kind {
             "computer.click" => "click",
+            "computer.double_click" => "double_click",
+            "computer.right_click" => "right_click",
+            "computer.middle_click" => "middle_click",
+            "computer.triple_click" => "triple_click",
             "computer.drag" => "drag",
             "computer.move" => "move",
             "computer.scroll" => "scroll",
@@ -285,6 +393,8 @@ impl Progress {
             }
             "computer.text" => "text",
             "computer.confirm" => "confirmation",
+            "computer.action" => "local_action",
+            "computer.screenshot" => "screenshot",
             "computer.sleep" | "computer.wait" => "wait",
             _ if crate::ink::is_drawing(kind) => "drawing",
             _ => "other",
@@ -294,15 +404,17 @@ impl Progress {
             && action.succeeded == succeeded
         {
             action.count += 1;
-        } else {
-            push(
-                &mut self.recent_actions,
-                Action {
-                    kind,
-                    succeeded,
-                    count: 1,
-                },
-            );
+        } else if let Some(evicted) = push_bounded(
+            &mut self.recent_actions,
+            Action {
+                kind,
+                succeeded,
+                count: 1,
+            },
+            MAX_RECENT_ITEMS,
+        ) {
+            let status = if evicted.succeeded { "ok" } else { "fail" };
+            self.archive_line(format!("{}x {} ({status})", evicted.count, evicted.kind));
         }
         succeeded && reply.is_some_and(|text| self.observe(text, true))
     }
@@ -364,4 +476,28 @@ fn only_reports_that_need_an_answer_block_pending_orders() {
     ] {
         assert!(!is_blocking_report(text), "{text}");
     }
+}
+
+#[test]
+fn overflow_entries_fold_into_archived_summary_and_ledger() {
+    let mut task = Task::new("Complete 20-step export");
+    for i in 1..=20 {
+        task.progress
+            .observe(&format!("[To Planner] Finished item {i}"), false);
+    }
+    task.flush_progress_milestones();
+    assert_eq!(task.progress.reports.len(), MAX_RECENT_ITEMS);
+    assert!(!task.progress.archived_summary.is_empty());
+    assert!(
+        task.progress
+            .archived_summary
+            .iter()
+            .any(|s| s.contains("Finished item 1"))
+    );
+    assert!(
+        task.ledger
+            .completed
+            .iter()
+            .any(|s| s.contains("Finished item 1"))
+    );
 }

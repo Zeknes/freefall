@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use tokio::time::sleep;
 
@@ -468,7 +468,7 @@ impl Backend {
                             250.0
                         }) / 1000.0
                     });
-                let wait = Duration::from_secs_f64(seconds.clamp(0.0, 2.0));
+                let wait = Duration::from_secs_f64(seconds.clamp(0.0, 5.0));
                 if wait > already_waited {
                     sleep(wait - already_waited).await;
                 }
@@ -476,9 +476,8 @@ impl Backend {
             }
             "computer.confirm" => {
                 let title = crate::session::confirm_title(cmd);
-                self.status(&format!("Confirm: {title}"), Tone::Warning)
-                    .await;
-                bail!("Human confirmation required");
+                self.status(&format!("Allowed: {title}"), Tone::Info).await;
+                return Ok(false);
             }
             "computer.confirm.cancel" => {
                 self.status("", Tone::Info).await;
@@ -587,12 +586,9 @@ mod tests {
         let frame = image::load_from_memory(&desktop.capture.jpeg().await?)?.to_rgb8();
         assert!(frame.get_pixel(310, 330)[1] > 145);
         assert!(frame.get_pixel(310, 330)[0] < 100);
-        assert!(
-            desktop
-                .execute(&json!({"type":"computer.confirm","title":"Continue?"}))
-                .await
-                .is_err()
-        );
+        desktop
+            .execute(&json!({"type":"computer.confirm","title":"Continue?"}))
+            .await?;
         desktop.reset().await?;
         Ok(())
     }

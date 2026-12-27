@@ -16,9 +16,9 @@ use crate::{
     actions::Actions,
     audio_devices::{normalize_device_name, validate_device_name},
     config::{
-        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, PlannerMode,
-        PlannerTools, ReviewChange, default_config_dir, parse_rtc_http_proxy, resolve_load_path_in,
-        resolve_save_path_in,
+        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, LongContextConfig, PlannerConfig,
+        PlannerMode, PlannerProvider, PlannerTools, ReviewChange, default_config_dir,
+        parse_rtc_http_proxy, resolve_load_path_in, resolve_save_path_in,
     },
 };
 
@@ -396,6 +396,10 @@ pub struct Options {
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
     #[arg(long)]
     prompt: Option<String>,
+    /// True while reconnecting after a long-context session rollover so the original
+    /// prompt is not re-sent while `planner_enabled()` and `demo()` remain unchanged.
+    #[arg(skip)]
+    rollover_resuming: bool,
     /// Extra session instructions, separate from the initial user message.
     #[arg(long, value_name = "TEXT")]
     context: Option<String>,
@@ -507,12 +511,27 @@ pub struct Options {
         conflicts_with = "no_planner"
     )]
     planner: bool,
+    /// Disable automatic long-context task anchoring and session rollover (overrides config.toml).
+    #[arg(long)]
+    no_long_context: bool,
     /// Disable the planner, overriding config.toml.
     #[arg(long, help_heading = "Advanced planning")]
     no_planner: bool,
-    /// With --planner, wait after each directive (step, default) or work through a queue (continuous).
+    /// With --planner, wait after each directive (step) or work through a queue (continuous, default).
     #[arg(long, value_enum, help_heading = "Advanced planning")]
     planner_mode: Option<PlannerMode>,
+    /// Planner backend provider (auto, codex-responses, codex-cli, open-ai-compat / openai-compat).
+    #[arg(long, value_enum, help_heading = "Advanced planning")]
+    planner_provider: Option<PlannerProvider>,
+    /// Base URL for an OpenAI-compatible planner endpoint.
+    #[arg(long, help_heading = "Advanced planning", value_name = "URL")]
+    planner_api_base: Option<String>,
+    /// Environment variable name holding the API key for an OpenAI-compatible planner endpoint.
+    #[arg(long, help_heading = "Advanced planning", value_name = "ENV")]
+    planner_api_key_env: Option<String>,
+    /// Named provider entry in ~/.agents/models.yaml for planner routing.
+    #[arg(long, help_heading = "Advanced planning", value_name = "NAME")]
+    planner_models_yaml_provider: Option<String>,
     /// Parent tools. Full runs the local Codex agent with live search and unrestricted shell access without approval.
     #[arg(long, value_enum, help_heading = "Advanced planning")]
     planner_tools: Option<PlannerTools>,
@@ -574,6 +593,18 @@ impl Options {
         if let Some(mode) = self.planner_mode {
             config.mode = mode;
         }
+        if let Some(provider) = self.planner_provider {
+            config.provider = provider;
+        }
+        if let Some(api_base) = &self.planner_api_base {
+            config.api_base = Some(api_base.clone());
+        }
+        if let Some(api_key_env) = &self.planner_api_key_env {
+            config.api_key_env = Some(api_key_env.clone());
+        }
+        if let Some(provider_name) = &self.planner_models_yaml_provider {
+            config.models_yaml_provider = Some(provider_name.clone());
+        }
         if let Some(tools) = self.planner_tools {
             config.tools = tools;
         }
@@ -603,6 +634,31 @@ impl Options {
             config.brief.clone_from(brief);
         }
         config
+    }
+
+    pub fn planner_provider(&self) -> PlannerProvider {
+        self.planner_provider.unwrap_or_else(|| {
+            self.loaded_config
+                .planner
+                .as_ref()
+                .map_or(PlannerProvider::Auto, |p| p.provider)
+        })
+    }
+
+    pub fn long_context(&self) -> &LongContextConfig {
+        &self.loaded_config.long_context
+    }
+
+    pub fn long_context_enabled(&self) -> bool {
+        !self.no_long_context && self.loaded_config.long_context.enabled
+    }
+
+    pub fn resolved_long_context(&self) -> LongContextConfig {
+        let mut cfg = self.loaded_config.long_context.clone();
+        if self.no_long_context {
+            cfg.enabled = false;
+        }
+        cfg
     }
 
     pub(crate) fn planner_text_only(&self) -> bool {
@@ -979,7 +1035,15 @@ impl Options {
             (self.context.is_some(), "--context"),
             (self.planner, "--planner"),
             (self.no_planner, "--no-planner"),
+            (self.no_long_context, "--no-long-context"),
             (self.planner_mode.is_some(), "--planner-mode"),
+            (self.planner_provider.is_some(), "--planner-provider"),
+            (self.planner_api_base.is_some(), "--planner-api-base"),
+            (self.planner_api_key_env.is_some(), "--planner-api-key-env"),
+            (
+                self.planner_models_yaml_provider.is_some(),
+                "--planner-models-yaml-provider",
+            ),
             (self.planner_tools.is_some(), "--planner-tools"),
             (self.planner_brief.is_some(), "--planner-brief"),
             (self.planner_model.is_some(), "--planner-model"),
@@ -1093,6 +1157,7 @@ impl Options {
             return Ok(());
         }
         self.planner_config().validate()?;
+        self.resolved_long_context().validate()?;
         if self.planner_prepare {
             ensure!(
                 self.prompt.as_deref().is_some_and(|s| !s.trim().is_empty()),
@@ -1220,8 +1285,7 @@ impl Options {
         self.timeout_secs()
             .map(Duration::from_secs_f64)
             .or_else(|| {
-                (!self.ui && !self.bar && !self.wake_word_enabled())
-                    .then_some(Duration::from_secs(35))
+                (self.demo() && !self.planner_enabled()).then_some(Duration::from_secs(35))
             })
     }
 
@@ -1239,6 +1303,22 @@ impl Options {
 
     pub fn set_prompt(&mut self, prompt: Option<String>) {
         self.prompt = prompt;
+    }
+
+    pub(crate) fn set_rollover_resuming(&mut self, v: bool) {
+        self.rollover_resuming = v;
+    }
+
+    pub(crate) fn rollover_resuming(&self) -> bool {
+        self.rollover_resuming
+    }
+
+    pub(crate) fn set_planner_interval(&mut self, seconds: u64) {
+        self.planner_interval = Some(seconds);
+    }
+
+    pub(crate) fn set_planner_review_on_report(&mut self, enabled: bool) {
+        self.planner_review_on_report = Some(enabled);
     }
 
     pub fn sandbox_task(&self) -> bool {
@@ -1763,7 +1843,7 @@ mod tests {
         );
         let file = Path::new("config.toml");
         let old = ConfigFile::parse_str("[planner]\nenabled = true", file)?;
-        assert_eq!(old.planner.as_ref().unwrap().mode, PlannerMode::Step);
+        assert_eq!(old.planner.as_ref().unwrap().mode, PlannerMode::Continuous);
         assert_eq!(old.planner.as_ref().unwrap().tools, PlannerTools::Full);
         opts.apply_config(&old);
         assert!(opts.planner_enabled());
@@ -1853,6 +1933,22 @@ mod tests {
         let ui = Options::parse_from(["freefall", "--ui"]);
         assert_eq!(ui.transport(), Transport::Chrome);
         assert_eq!(ui.limit(), None);
+        assert_eq!(
+            Options::parse_from(["freefall", "--interactive"]).limit(),
+            None
+        );
+        assert_eq!(
+            Options::parse_from(["freefall", "--mode", "linux"]).limit(),
+            None
+        );
+        assert_eq!(
+            Options::parse_from(["freefall", "--planner", "--prompt", "Long task"]).limit(),
+            None
+        );
+        assert_eq!(
+            Options::parse_from(["freefall", "--mode", "linux", "--timeout", "90"]).limit(),
+            Some(Duration::from_secs(90))
+        );
     }
 
     #[test]
@@ -2414,6 +2510,7 @@ argv = ["uname", "-sm"]
                 use_audio_settings: true,
                 ..Default::default()
             }),
+            long_context: LongContextConfig::default(),
             wake_word: None,
             rtc_http_proxy: None,
             ios_wda_url: None,
@@ -2783,5 +2880,34 @@ argv = ["uname", "-sm"]
             assert!(!other.ios_text_only(), "mode {mode} must ignore ios_view");
         }
         Ok(())
+    }
+
+    #[test]
+    fn rollover_resuming_preserves_planner_and_non_demo_mode() {
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--planner",
+            "--prompt",
+            "Complete multi-step deployment",
+        ]);
+        assert!(opts.planner_enabled());
+        assert!(!opts.demo());
+        assert!(!opts.rollover_resuming());
+
+        opts.set_rollover_resuming(true);
+        assert!(opts.rollover_resuming());
+        assert!(
+            opts.planner_enabled(),
+            "rollover_resuming must preserve planner_enabled() for --planner --prompt"
+        );
+        assert!(
+            !opts.demo(),
+            "rollover_resuming must not flip sandbox --prompt into demo()"
+        );
+
+        let mut non_planner = Options::parse_from(["freefall", "--prompt", "Custom sandbox goal"]);
+        assert!(!non_planner.demo());
+        non_planner.set_rollover_resuming(true);
+        assert!(!non_planner.demo());
     }
 }

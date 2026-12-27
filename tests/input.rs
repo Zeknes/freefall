@@ -1822,6 +1822,346 @@ fn umbriel_input_capture_hotkeys_inspect_and_noctalia_launcher() -> Result<()> {
     )
 }
 
+#[test]
+fn niri_standard_dms_launcher_open_query_and_fuzzel_fallback() -> Result<()> {
+    isolated_on(
+        "niri_standard_dms_launcher_open_query_and_fuzzel_fallback",
+        "NIRI_SOCKET",
+        async {
+            use std::os::unix::fs::PermissionsExt;
+
+            wayland_worker()?;
+            fs::remove_file("noctalia")?;
+            fs::write(
+                "dms",
+                r#"#!/bin/sh
+echo "dms $*" >> calls
+case "$*" in
+    'ipc call island status')
+        echo "Target not found."
+        exit 0 ;;
+    'ipc call launcher open')
+        if test -f fail-dms; then echo "No running instance"; exit 1; fi
+        if test -f fail-launcher; then echo "Target not found."; exit 0; fi
+        echo "LAUNCHER_OPEN_SUCCESS" ;;
+    'ipc call spotlight open')
+        if test -f fail-dms; then echo "No running instance"; exit 1; fi
+        echo "SPOTLIGHT_OPEN_SUCCESS" ;;
+    'ipc call launcher openQuery '*)
+        if test -f fail-open-query || test -f fail-launcher; then echo "Target not found."; exit 0; fi
+        echo "LAUNCHER_OPEN_SUCCESS" ;;
+    'ipc call spotlight openQuery '*)
+        if test -f fail-open-query; then echo "Target not found."; exit 0; fi
+        echo "SPOTLIGHT_OPEN_SUCCESS" ;;
+esac
+"#,
+            )?;
+            fs::set_permissions("dms", fs::Permissions::from_mode(0o700))?;
+            fs::write(
+                "fuzzel",
+                "#!/bin/sh\necho \"fuzzel $*\" >> calls\nexec \"$SLEEP\" 5\n",
+            )?;
+            fs::set_permissions("fuzzel", fs::Permissions::from_mode(0o700))?;
+
+            let mut desktop = Backend::open(&linux_options()).await?;
+
+            // Standard DMS without DIsland: launcher open succeeds even though island status prints "Target not found."
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
+            // Typing with trailing newline uses openQuery + virtual Enter, bypassing wtype/IME.
+            desktop
+                .execute(&json!({"type":"computer.text","text":"chrome\n"}))
+                .await?;
+            // After Enter clears launcher mode, ordinary text goes through wtype again.
+            desktop
+                .execute(&json!({"type":"computer.text","text":"plain"}))
+                .await?;
+
+            // Fallback to `spotlight open` when `launcher open` reports Target not found.
+            fs::write("fail-launcher", "")?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.text","text":"firefox"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.press","key":"enter"}))
+                .await?;
+            fs::remove_file("fail-launcher")?;
+
+            // Fallback to wtype when openQuery fails.
+            fs::write("fail-open-query", "")?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.text","text":"fallback"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.press","key":"escape"}))
+                .await?;
+            fs::remove_file("fail-open-query")?;
+
+            // When DMS is not running at all, fall back to fuzzel.
+            fs::write("fail-dms", "")?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
+            desktop.reset().await?;
+
+            let calls = fs::read_to_string("calls")?;
+            assert!(
+                calls.contains(
+                    "dms ipc call launcher open\ndms ipc call island status\ndms ipc call launcher openQuery chrome\nwtype -s 45 -- plain\n"
+                ),
+                "{calls}"
+            );
+            assert!(
+                calls.contains(
+                    "dms ipc call launcher open\ndms ipc call spotlight open\ndms ipc call island status\ndms ipc call launcher openQuery firefox\ndms ipc call spotlight openQuery firefox\n"
+                ),
+                "{calls}"
+            );
+            assert!(
+                calls.contains(
+                    "dms ipc call launcher openQuery fallback\ndms ipc call spotlight openQuery fallback\nwtype -s 45 -- fallback\n"
+                ),
+                "{calls}"
+            );
+            assert!(
+                calls.contains("fuzzel --prompt=Open app:  --no-exit-on-keyboard-focus-loss\n"),
+                "{calls}"
+            );
+
+            let packets = wayland_packets()?;
+            assert_eq!(
+                packets,
+                [
+                    json!({"op":"press","code":28,"mods":0}),
+                    json!({"op":"press","code":28,"mods":0}),
+                    json!({"op":"press","code":1,"mods":0}),
+                ]
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn niri_config_shortcuts_intercept_and_show_desktop() -> Result<()> {
+    isolated_on(
+        "niri_config_shortcuts_intercept_and_show_desktop",
+        "NIRI_SOCKET",
+        async {
+            use std::os::unix::fs::PermissionsExt;
+
+            wayland_worker()?;
+            fs::write(
+                "dms",
+                r#"#!/bin/sh
+echo "dms $*" >> calls
+case "$*" in
+    'ipc call island status') echo "Target not found." ;;
+    'ipc call launcher open') echo "LAUNCHER_OPEN_SUCCESS" ;;
+esac
+"#,
+            )?;
+            fs::set_permissions("dms", fs::Permissions::from_mode(0o700))?;
+
+            let xdg_dir = env::current_dir()?.join("xdg");
+            fs::create_dir_all(xdg_dir.join("niri"))?;
+            fs::write(
+                xdg_dir.join("niri/config.kdl"),
+                r#"
+binds {
+    Mod+Space hotkey-overlay-title="Run an Application" { spawn-sh "dms ipc call spotlight toggle"; }
+    Mod+B { spawn "google-chrome"; }
+    Mod+O repeat=false { toggle-overview; }
+    Mod+S { spawn "flatpak" "run" "cn.feishu.Feishu"; }
+    Mod+Shift+V { spawn-sh "dms ipc call clipboard toggle"; }
+    Mod+1 { focus-workspace 1; }
+    Mod+Minus { set-column-width "-10%"; }
+    Mod+Shift+E { quit; }
+}
+"#,
+            )?;
+            // Isolated single-threaded child process created solely for this test.
+            unsafe {
+                env::set_var("XDG_CONFIG_HOME", &xdg_dir);
+            }
+
+            let mut desktop = Backend::open(&linux_options()).await?;
+            for cmd in [
+                json!({"type":"computer.hotkey","keys":["cmd","b"]}),
+                json!({"type":"computer.hotkey","keys":["cmd","o"]}),
+                json!({"type":"computer.hotkey","keys":["cmd","space"]}),
+                json!({"type":"computer.hotkey","keys":["cmd","s"]}),
+                json!({"type":"computer.hotkey","keys":["cmd","shift","v"]}),
+                json!({"type":"computer.hotkey","keys":["cmd","1"]}),
+                json!({"type":"computer.hotkey","keys":["cmd","minus"]}),
+                json!({"type":"computer.hotkey","name":"show_desktop"}),
+                // Filtered dangerous `quit` bind is not intercepted by Niri IPC.
+                json!({"type":"computer.hotkey","keys":["cmd","shift","e"]}),
+            ] {
+                desktop.execute(&cmd).await?;
+            }
+            desktop.reset().await?;
+
+            let calls = fs::read_to_string("calls")?;
+            assert!(calls.contains("niri msg action spawn -- google-chrome\n"), "{calls}");
+            assert!(calls.contains("niri msg action toggle-overview\n"), "{calls}");
+            assert!(
+                calls.contains("dms ipc call launcher open\ndms ipc call island status\n"),
+                "{calls}"
+            );
+            assert!(
+                calls.contains("niri msg action spawn -- flatpak run cn.feishu.Feishu\n"),
+                "{calls}"
+            );
+            assert!(
+                calls.contains("niri msg action spawn-sh -- dms ipc call clipboard toggle\n"),
+                "{calls}"
+            );
+            assert!(
+                calls.contains("niri msg action focus-workspace 1\n"),
+                "{calls}"
+            );
+            assert!(
+                calls.contains("niri msg action set-column-width -- -10%\n"),
+                "{calls}"
+            );
+            assert!(!calls.contains("niri msg action quit"), "{calls}");
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|l| *l == "niri msg action toggle-overview")
+                    .count(),
+                2,
+                "{calls}"
+            );
+
+            assert_eq!(
+                wayland_packets()?,
+                [json!({"op":"press","code":18,"mods":65})]
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn niri_dms_launcher_state_clears_on_navigation_and_avoids_chunk_overwrite() -> Result<()> {
+    isolated_on(
+        "niri_dms_launcher_state_clears_on_navigation_and_avoids_chunk_overwrite",
+        "NIRI_SOCKET",
+        async {
+            use std::os::unix::fs::PermissionsExt;
+
+            wayland_worker()?;
+            fs::write(
+                "dms",
+                r#"#!/bin/sh
+echo "dms $*" >> calls
+case "$*" in
+    'ipc call island status') echo "Target not found." ;;
+    'ipc call launcher open') echo "LAUNCHER_OPEN_SUCCESS" ;;
+    'ipc call launcher openQuery '*) echo "LAUNCHER_OPEN_SUCCESS" ;;
+    'ipc call spotlight openQuery '*) echo "SPOTLIGHT_OPEN_SUCCESS" ;;
+esac
+"#,
+            )?;
+            fs::set_permissions("dms", fs::Permissions::from_mode(0o700))?;
+
+            let xdg_dir = env::current_dir()?.join("xdg");
+            fs::create_dir_all(xdg_dir.join("niri"))?;
+            fs::write(
+                xdg_dir.join("niri/config.kdl"),
+                r#"
+binds {
+    Mod+Space { spawn "dms" "ipc" "call" "spotlight" "toggle"; }
+    Mod+B { spawn "google-chrome"; }
+}
+"#,
+            )?;
+            // Isolated single-threaded child process created solely for this test.
+            unsafe {
+                env::set_var("XDG_CONFIG_HOME", &xdg_dir);
+            }
+
+            let mut desktop = Backend::open(&linux_options()).await?;
+
+            // Opening DMS via `spawn "dms" "ipc" "call" "spotlight" "toggle"` then leaving via
+            // `cmd+b` without Enter/Esc must clear launcher state so typing goes to wtype.
+            desktop
+                .execute(&json!({"type":"computer.hotkey","keys":["cmd","space"]}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","keys":["cmd","b"]}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.text","text":"hello"}))
+                .await?;
+
+            // Leaving DMS via `hotkey show_desktop` must also clear launcher state.
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"show_desktop"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.text","text":"world"}))
+                .await?;
+
+            // Chunked input inside DMS launcher: only the first chunk uses openQuery;
+            // the second chunk appends via wtype instead of overwriting the query.
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.text","text":"goo"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.text","text":"gle"}))
+                .await?;
+            desktop
+                .execute(&json!({"type":"computer.press","key":"enter"}))
+                .await?;
+            desktop.reset().await?;
+
+            let calls = fs::read_to_string("calls")?;
+            assert!(
+                calls.contains(
+                    "dms ipc call launcher open\ndms ipc call island status\nniri msg action spawn -- google-chrome\nwtype -s 45 -- hello\n"
+                ),
+                "{calls}"
+            );
+            assert!(
+                calls.contains(
+                    "dms ipc call launcher open\ndms ipc call island status\nniri msg action toggle-overview\nwtype -s 45 -- world\n"
+                ),
+                "{calls}"
+            );
+            assert!(
+                calls.contains(
+                    "dms ipc call launcher open\ndms ipc call island status\ndms ipc call launcher openQuery goo\nwtype -s 45 -- gle\n"
+                ),
+                "{calls}"
+            );
+            assert!(!calls.contains("openQuery hello"), "{calls}");
+            assert!(!calls.contains("openQuery world"), "{calls}");
+            assert!(!calls.contains("openQuery gle"), "{calls}");
+            assert_eq!(
+                wayland_packets()?,
+                [json!({"op":"press","code":28,"mods":0})]
+            );
+            Ok(())
+        },
+    )
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires headless umbriel environment (umbriel, grim, wtype, mousepad, galculator, tesseract)"]
