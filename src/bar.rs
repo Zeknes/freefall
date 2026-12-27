@@ -1106,6 +1106,9 @@ impl SettingsEditor {
             fps,
             timeout,
             context,
+            system_prompt: base.system_prompt.clone(),
+            system_prompt_file: base.system_prompt_file.clone(),
+            system_prompt_raw: base.system_prompt_raw,
             wake_word,
             planner: merge_setting(
                 base.planner.clone(),
@@ -15226,5 +15229,75 @@ mod tests {
         assert!(!state.mirror_preview);
         assert_eq!(state.live_overlay, None);
         assert!(!state.can_test_overlay());
+    }
+
+    #[test]
+    fn settings_editor_preserves_custom_system_prompt_fields_on_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("config.toml");
+        let skydive_file = dir.path().join("skydive.md");
+        let planner_file = dir.path().join("planner.md");
+        std::fs::write(&skydive_file, "Skydive prompt from file\n")?;
+        std::fs::write(&planner_file, "Planner prompt from file\n")?;
+
+        let initial = ConfigFile {
+            system_prompt: Some("Custom Skydive inline".into()),
+            system_prompt_file: Some(skydive_file.display().to_string()),
+            system_prompt_raw: true,
+            planner: Some(PlannerConfig {
+                enabled: true,
+                system_prompt: Some("Custom Planner inline".into()),
+                system_prompt_file: Some(planner_file.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        initial.save_to_path(&config_path)?;
+
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+
+        let mut editor = SettingsEditor::from_options(&opts);
+        editor.bar_theme = BarTheme::Dark;
+        editor.fps = 12.0;
+        editor.planner.interval_seconds = 20;
+
+        let saved = editor.save_now().expect("settings save should succeed");
+        assert_eq!(saved.system_prompt.as_deref(), Some("Custom Skydive inline"));
+        assert_eq!(
+            saved.system_prompt_file.as_deref(),
+            Some(skydive_file.to_str().unwrap())
+        );
+        assert!(saved.system_prompt_raw);
+        let saved_planner = saved.planner.as_ref().expect("planner config preserved");
+        assert_eq!(
+            saved_planner.system_prompt.as_deref(),
+            Some("Custom Planner inline")
+        );
+        assert_eq!(
+            saved_planner.system_prompt_file.as_deref(),
+            Some(planner_file.to_str().unwrap())
+        );
+
+        let reloaded = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(reloaded.system_prompt, saved.system_prompt);
+        assert_eq!(reloaded.system_prompt_file, saved.system_prompt_file);
+        assert_eq!(reloaded.system_prompt_raw, saved.system_prompt_raw);
+        assert_eq!(
+            reloaded.planner.as_ref().unwrap().system_prompt,
+            saved_planner.system_prompt
+        );
+        assert_eq!(
+            reloaded.planner.as_ref().unwrap().system_prompt_file,
+            saved_planner.system_prompt_file
+        );
+        Ok(())
     }
 }

@@ -29,6 +29,11 @@ pub const DEFAULT_AUTO_UPDATE: bool = true;
 /// Half the collapsed bar height, also the default for fully rounded ends.
 pub const MAX_BAR_CORNER_RADIUS: u8 = 25;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 256 * 1024;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// How quickly the Windows backend performs pointer, click and typing commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -107,6 +112,10 @@ pub struct PlannerConfig {
     pub instructions: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub brief: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_file: Option<String>,
 }
 
 impl Default for PlannerConfig {
@@ -130,6 +139,8 @@ impl Default for PlannerConfig {
             service_tier: String::new(),
             instructions: String::new(),
             brief: String::new(),
+            system_prompt: None,
+            system_prompt_file: None,
         }
     }
 }
@@ -251,7 +262,22 @@ impl PlannerConfig {
                 );
             }
         }
+        validate_system_prompt_fields(
+            "planner.system_prompt",
+            "planner.system_prompt_file",
+            self.system_prompt.as_deref(),
+            self.system_prompt_file.as_deref(),
+        )?;
         Self::validate_interval(self.interval_seconds)
+    }
+
+    pub fn resolve_system_prompt(&self) -> Result<Option<String>> {
+        resolve_system_prompt_fields(
+            "planner.system_prompt",
+            "planner.system_prompt_file",
+            self.system_prompt.as_deref(),
+            self.system_prompt_file.as_deref(),
+        )
     }
 
     /// The Codex `service_tier` request value, if any.
@@ -403,6 +429,12 @@ pub struct ConfigFile {
     pub timeout: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_file: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub system_prompt_raw: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_word: Option<WakeWordSetting>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -498,6 +530,12 @@ impl ConfigFile {
             validate_device_name(device)?;
         }
         self.resolved_wake_config().validate()?;
+        validate_system_prompt_fields(
+            "system_prompt",
+            "system_prompt_file",
+            self.system_prompt.as_deref(),
+            self.system_prompt_file.as_deref(),
+        )?;
         if let Some(planner) = &self.planner {
             planner.validate()?;
         }
@@ -506,6 +544,15 @@ impl ConfigFile {
             parse_rtc_http_proxy(proxy)?;
         }
         Ok(())
+    }
+
+    pub fn resolve_system_prompt(&self) -> Result<Option<String>> {
+        resolve_system_prompt_fields(
+            "system_prompt",
+            "system_prompt_file",
+            self.system_prompt.as_deref(),
+            self.system_prompt_file.as_deref(),
+        )
     }
 
     pub fn parse_str(content: &str, path: &Path) -> Result<Self> {
@@ -628,6 +675,152 @@ pub fn default_state_dir() -> Option<PathBuf> {
 
 pub fn default_toml_path() -> Option<PathBuf> {
     default_config_dir().map(|dir| dir.join("freefall").join(CONFIG_TOML_NAME))
+}
+
+pub fn default_freefall_config_dir() -> Option<PathBuf> {
+    default_config_dir().map(|dir| dir.join("freefall"))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+pub fn resolve_prompt_file_path_in(
+    raw: &str,
+    home: Option<&Path>,
+    freefall_config_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "Prompt file path must be non-empty single-line text"
+    );
+    if trimmed == "~" {
+        return home
+            .map(Path::to_path_buf)
+            .context("Could not determine home directory to expand `~`");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let home = home.context("Could not determine home directory to expand `~/`")?;
+        return Ok(home.join(rest));
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let base = freefall_config_dir.context(
+        "Could not determine freefall configuration directory for relative prompt file path",
+    )?;
+    Ok(base.join(path))
+}
+
+pub fn resolve_prompt_file_path(raw: &str) -> Result<PathBuf> {
+    resolve_prompt_file_path_in(
+        raw,
+        home_dir().as_deref(),
+        default_freefall_config_dir().as_deref(),
+    )
+}
+
+fn validate_prompt_text(field: &str, text: &str) -> Result<()> {
+    ensure!(
+        text.len() <= MAX_SYSTEM_PROMPT_BYTES,
+        "{field} exceeds maximum length of {MAX_SYSTEM_PROMPT_BYTES} bytes"
+    );
+    ensure!(
+        !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+        "{field} contains disallowed control characters"
+    );
+    Ok(())
+}
+
+pub fn load_prompt_file_in(
+    field: &str,
+    raw_path: &str,
+    home: Option<&Path>,
+    freefall_config_dir: Option<&Path>,
+) -> Result<String> {
+    let resolved = resolve_prompt_file_path_in(raw_path, home, freefall_config_dir)
+        .with_context(|| format!("Invalid {field}"))?;
+    let content = std::fs::read_to_string(&resolved)
+        .with_context(|| format!("Reading {field} from {}", resolved.display()))?;
+    let trimmed = content.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "{field} ({}) is empty",
+        resolved.display()
+    );
+    validate_prompt_text(field, trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
+pub fn load_prompt_file(field: &str, raw_path: &str) -> Result<String> {
+    load_prompt_file_in(
+        field,
+        raw_path,
+        home_dir().as_deref(),
+        default_freefall_config_dir().as_deref(),
+    )
+}
+
+pub fn validate_system_prompt_fields(
+    inline_field: &str,
+    file_field: &str,
+    inline: Option<&str>,
+    file: Option<&str>,
+) -> Result<()> {
+    if let Some(raw) = inline {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            validate_prompt_text(inline_field, trimmed)?;
+        }
+    }
+    if let Some(raw_path) = file {
+        let trimmed = raw_path.trim();
+        if !trimmed.is_empty() {
+            let _ = load_prompt_file(file_field, trimmed)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_system_prompt_fields(
+    inline_field: &str,
+    file_field: &str,
+    inline: Option<&str>,
+    file: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(raw) = inline {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            validate_prompt_text(inline_field, trimmed)?;
+            return Ok(Some(trimmed.to_owned()));
+        }
+    }
+    if let Some(raw_path) = file {
+        let trimmed = raw_path.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(load_prompt_file(file_field, trimmed)?));
+        }
+    }
+    Ok(None)
 }
 
 pub fn legacy_json_path() -> Option<PathBuf> {
@@ -803,6 +996,10 @@ mod tests {
     #[test]
     fn toml_and_json_round_trip_all_settings() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let skydive_prompt_path = dir.path().join("skydive_prompt.md");
+        std::fs::write(&skydive_prompt_path, "Custom Skydive prompt from file.\n")?;
+        let planner_prompt_path = dir.path().join("planner_prompt.md");
+        std::fs::write(&planner_prompt_path, "Custom Planner prompt from file.\n")?;
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             bar_corner_radius: Some(12),
@@ -830,6 +1027,9 @@ mod tests {
             fps: Some(15.0),
             timeout: Some(120.0),
             context: Some("Be brief.".into()),
+            system_prompt: Some("Inline Skydive system prompt.".into()),
+            system_prompt_file: Some(skydive_prompt_path.display().to_string()),
+            system_prompt_raw: true,
             wake_word: None,
             planner: Some(PlannerConfig {
                 enabled: true,
@@ -844,6 +1044,8 @@ mod tests {
                 timeout_seconds: 60,
                 instructions: "Keep the queue moving.".into(),
                 brief: "Review urgent items first.".into(),
+                system_prompt: Some("Inline Planner system prompt.".into()),
+                system_prompt_file: Some(planner_prompt_path.display().to_string()),
                 ..Default::default()
             }),
             long_context: LongContextConfig {
@@ -1135,5 +1337,108 @@ mod tests {
         let err = ConfigFile::parse_str("ios_view = \"floating\"\n", Path::new("config.toml"))
             .unwrap_err();
         assert!(format!("{err:#}").contains("floating"), "{err:#}");
+    }
+
+    #[test]
+    fn system_prompt_file_expands_tilde_relative_paths_and_validates_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("home");
+        let cfg_dir = home.join(".config").join("freefall");
+        std::fs::create_dir_all(home.join("prompts"))?;
+        std::fs::create_dir_all(&cfg_dir)?;
+
+        let tilde_file = home.join("prompts").join("skydive.md");
+        std::fs::write(&tilde_file, "Line 1\n\tLine 2\r\n")?;
+        let rel_file = cfg_dir.join("planner.md");
+        std::fs::write(&rel_file, "Planner custom base\n")?;
+        let empty_file = cfg_dir.join("empty.md");
+        std::fs::write(&empty_file, "   \n\t  ")?;
+
+        assert_eq!(
+            resolve_prompt_file_path_in("~/prompts/skydive.md", Some(&home), Some(&cfg_dir))?,
+            tilde_file
+        );
+        assert_eq!(
+            resolve_prompt_file_path_in("planner.md", Some(&home), Some(&cfg_dir))?,
+            rel_file
+        );
+        assert_eq!(
+            resolve_prompt_file_path_in(
+                rel_file.to_str().unwrap(),
+                Some(&home),
+                Some(&cfg_dir)
+            )?,
+            rel_file
+        );
+
+        assert_eq!(
+            load_prompt_file_in(
+                "system_prompt_file",
+                "~/prompts/skydive.md",
+                Some(&home),
+                Some(&cfg_dir)
+            )?,
+            "Line 1\n\tLine 2"
+        );
+        assert_eq!(
+            load_prompt_file_in(
+                "planner.system_prompt_file",
+                "planner.md",
+                Some(&home),
+                Some(&cfg_dir)
+            )?,
+            "Planner custom base"
+        );
+
+        let missing_err = load_prompt_file_in(
+            "system_prompt_file",
+            "does-not-exist.md",
+            Some(&home),
+            Some(&cfg_dir),
+        )
+        .unwrap_err();
+        assert!(format!("{missing_err:#}").contains("does-not-exist.md"));
+
+        let empty_err = load_prompt_file_in(
+            "system_prompt_file",
+            "empty.md",
+            Some(&home),
+            Some(&cfg_dir),
+        )
+        .unwrap_err();
+        assert!(format!("{empty_err:#}").contains("is empty"));
+
+        // Inline priority over file; empty inline falls back to file.
+        assert_eq!(
+            resolve_system_prompt_fields(
+                "system_prompt",
+                "system_prompt_file",
+                Some("  Inline wins  "),
+                Some(rel_file.to_str().unwrap()),
+            )?
+            .as_deref(),
+            Some("Inline wins")
+        );
+        assert_eq!(
+            resolve_system_prompt_fields(
+                "system_prompt",
+                "system_prompt_file",
+                Some("   "),
+                Some(rel_file.to_str().unwrap()),
+            )?
+            .as_deref(),
+            Some("Planner custom base")
+        );
+
+        // Disallowed control chars rejected, default raw=false omitted from TOML.
+        let bad_ctrl = ConfigFile {
+            system_prompt: Some("bad\0prompt".into()),
+            ..Default::default()
+        };
+        assert!(bad_ctrl.validate().is_err());
+
+        let default_toml = ConfigFile::default().to_formatted_string(ConfigFormat::Toml)?;
+        assert!(!default_toml.contains("system_prompt_raw"));
+        Ok(())
     }
 }

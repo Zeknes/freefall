@@ -80,6 +80,10 @@ fn run(mut opts: Options) -> Result<()> {
     }
     opts.load_session_config()?;
     opts.validate()?;
+    if opts.print_planner_prompt {
+        println!("{}", freefall::session::planner_system_prompt(&opts)?);
+        return Ok(());
+    }
     if !(opts.demo
         || opts.print_context
         || opts.install_gnome_extension

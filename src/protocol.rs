@@ -287,9 +287,17 @@ impl Screen {
         let x11_replies = opts.replies.is_some() || (opts.bar && capture.is_x11());
         #[cfg(not(target_os = "linux"))]
         let x11_replies = false;
-        let mut session =
-            self.session_with_bindings(opts, &bindings, displays.as_deref(), x11_replies);
-        if let Some(layout) = capture.layout()
+        let custom_prompt = opts.resolve_system_prompt()?;
+        let is_raw = custom_prompt.is_some() && opts.system_prompt_raw();
+        let mut session = self.session_with_bindings_and_prompt(
+            opts,
+            &bindings,
+            displays.as_deref(),
+            x11_replies,
+            custom_prompt.as_deref(),
+        );
+        if !is_raw
+            && let Some(layout) = capture.layout()
             && let Some(context) = session["context"].as_str()
         {
             session["context"] = Value::String(format!("{context}{layout}"));
@@ -312,80 +320,25 @@ impl Screen {
         niri: Option<&str>,
         x11_replies: bool,
     ) -> Value {
-        let is_niri = niri.is_some();
-        let has_niri_shortcuts = is_niri
-            && opts.mode == Mode::Linux
-            && opts.share_hyprland_bindings()
-            && !bindings.is_empty();
-        let dms_active = opts.mode == Mode::Linux && detect_dms_active();
-        let device = platform::instructions_with_capabilities(
-            opts.mode,
-            is_niri,
-            has_niri_shortcuts,
-            dms_active,
-        );
-        let (w, h) = (self.width, self.height);
-        let mut context = format!(
-            "You are controlling a {w}x{h} {device} Click coordinates are in image pixels (0..{w}, 0..{h}). When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
-        );
+        let custom_prompt = opts.resolve_system_prompt().unwrap_or_default();
+        self.session_with_bindings_and_prompt(
+            opts,
+            bindings,
+            niri,
+            x11_replies,
+            custom_prompt.as_deref(),
+        )
+    }
+
+    fn session_with_bindings_and_prompt(
+        self,
+        opts: &Options,
+        bindings: &str,
+        niri: Option<&str>,
+        x11_replies: bool,
+        custom_prompt: Option<&str>,
+    ) -> Value {
         let directed = opts.planner_enabled();
-        if directed {
-            let continuous = opts.planner_config().mode == PlannerMode::Continuous;
-            context.push_str(" You are the real-time operator for a parent planner. \
-                Wait for a typed '[Planner] Directive:' before acting. Each directive replaces the previous one. \
-                Work only within that objective. Choose individual actions using the current screen. \
-                A '[Planner] Message:' can clarify, answer or ask a question without changing the objective. \
-                On '[Planner] Hold', stop and release all inputs. Audio can carry new instructions.");
-            if continuous {
-                context.push_str(" The parent manages strategy and may give you several short-term orders at once. \
-                    The directive sets your role and limits. The queue tells you what to do now. \
-                    Handle selection, positioning and timing efficiently. Move to the next feasible item immediately. \
-                    During waits do other queued work. If a prerequisite is pending, check again shortly. \
-                    When the same standing orders arrive with a new queue, replace the remaining priorities. \
-                    Finish any current gesture, check the live screen and skip completed items. \
-                    If an order stops making sense, report what changed and continue other feasible orders. \
-                    Leave changes of plan to the parent. When the queue is exhausted, report once and wait for orders. \
-                    Stop when the task is complete. \
-                    Send reports about significant changes, blockers, questions or completion");
-            } else {
-                context.push_str(" Report milestones, completion, blockers and questions");
-            }
-            context.push_str(
-                " to the parent with the prefix [To Planner] in a short status label or text1 ink reply (delivered to the parent without drawing on screen). Never type reports into an app.",
-            );
-            if !continuous {
-                context.push_str(" If blocked, wait for the parent's answer. When finished, wait for a new directive.");
-            }
-        } else {
-            context.push_str(
-                " Periodic '[Task Anchor]' and '[Session Refreshed]' messages restate the active goal and recent progress; follow them and continue from the live screen.",
-            );
-        }
-        if let Some(displays) = niri {
-            context.push_str(displays);
-        }
-        if let Some(extra) = opts.context().map(str::trim).filter(|s| !s.is_empty()) {
-            context.push('\n');
-            context.push_str(extra);
-        }
-        if !directed && let Some(notes) = opts.session_context() {
-            context.push_str("\n\nSession notes:\n");
-            context.push_str(notes);
-        }
-        if opts.mode == Mode::Linux && opts.share_hyprland_bindings() && !bindings.is_empty() {
-            if is_niri {
-                context.push_str("\nNiri shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release.\n");
-            } else {
-                context.push_str("\nHyprland shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release. Use these labels only as a reference.\n");
-            }
-            context.push_str(bindings);
-        }
-        if opts.mode == Mode::Linux {
-            let apps = desktop_apps_summary();
-            if !apps.is_empty() {
-                context.push_str(&apps);
-            }
-        }
         let mut computer = json!({
             "platform": platform::profile(opts.mode),
             "command_extensions": ["hangup"],
@@ -397,45 +350,165 @@ impl Screen {
         }
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
-            let text_only = opts.ios_text_only();
-            if directed && text_only {
-                context.push_str(" The only drawing tool is text1. Use it for [To Planner] reports, which go to the parent. Any position works. Do not use pens or the eraser.");
-            } else if directed {
-                context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for [To Planner] reports (delivered to the parent without drawing on screen).");
-            } else if text_only {
-                context.push_str(" The only drawing tool is text1. Its text goes to a panel beside the phone and never appears in the video, so any position works. Do not use pens or the eraser.");
-            } else {
-                context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
-            }
-            if opts.mode == Mode::Ios && !text_only {
-                context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
-            } else if opts.mode == Mode::Webos {
-                if !directed && opts.webos_toasts_enabled() {
-                    context.push_str(" The user sees drawings over a live view of the TV on their computer, and brief text1 replies also appear as on-screen toast notifications on the TV.");
-                } else {
-                    context.push_str(" The user sees drawings over a live view of the TV on their computer, not on the TV itself.");
-                }
-            }
-            if x11_replies {
-                context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
-            }
-            if !directed && text_only {
-                context.push_str(" Answer spoken or typed questions with a brief text1 ink reply.");
-            } else if !directed {
-                context.push_str(" Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
-            }
-            if opts.has_local_actions() {
-                opts.actions.describe(&mut context);
-            } else {
-                context.push_str(" Use text for typing into an app only.");
-            }
         } else if directed {
             computer["drawing"] = json!({"supported":["ink"]});
-            context.push_str(" Enabled drawing tools: text1. Use text1 only for [To Planner] reports to the parent; they are delivered to the planner without drawing on screen.");
         }
-        if !self.ink && opts.has_local_actions() {
-            opts.actions.describe(&mut context);
-        }
+
+        let context = if let Some(custom) = custom_prompt {
+            let mut context = custom.to_owned();
+            if opts.system_prompt_raw() {
+                if let Some(extra) = opts.context().map(str::trim).filter(|s| !s.is_empty()) {
+                    context.push('\n');
+                    context.push_str(extra);
+                }
+            } else {
+                let is_niri = niri.is_some();
+                if let Some(displays) = niri {
+                    context.push_str(displays);
+                }
+                if let Some(extra) = opts.context().map(str::trim).filter(|s| !s.is_empty()) {
+                    context.push('\n');
+                    context.push_str(extra);
+                }
+                if !directed && let Some(notes) = opts.session_context() {
+                    context.push_str("\n\nSession notes:\n");
+                    context.push_str(notes);
+                }
+                if opts.mode == Mode::Linux && opts.share_hyprland_bindings() && !bindings.is_empty()
+                {
+                    if is_niri {
+                        context.push_str("\nNiri shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release.\n");
+                    } else {
+                        context.push_str("\nHyprland shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release. Use these labels only as a reference.\n");
+                    }
+                    context.push_str(bindings);
+                }
+                if opts.mode == Mode::Linux {
+                    let apps = desktop_apps_summary();
+                    if !apps.is_empty() {
+                        context.push_str(&apps);
+                    }
+                }
+                if opts.has_local_actions() {
+                    opts.actions.describe(&mut context);
+                }
+            }
+            context
+        } else {
+            let is_niri = niri.is_some();
+            let has_niri_shortcuts = is_niri
+                && opts.mode == Mode::Linux
+                && opts.share_hyprland_bindings()
+                && !bindings.is_empty();
+            let dms_active = opts.mode == Mode::Linux && detect_dms_active();
+            let device = platform::instructions_with_capabilities(
+                opts.mode,
+                is_niri,
+                has_niri_shortcuts,
+                dms_active,
+            );
+            let (w, h) = (self.width, self.height);
+            let mut context = format!(
+                "You are controlling a {w}x{h} {device} Click coordinates are in image pixels (0..{w}, 0..{h}). When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
+            );
+            if directed {
+                let continuous = opts.planner_config().mode == PlannerMode::Continuous;
+                context.push_str(" You are the real-time operator for a parent planner. \
+                    Wait for a typed '[Planner] Directive:' before acting. Each directive replaces the previous one. \
+                    Work only within that objective. Choose individual actions using the current screen. \
+                    A '[Planner] Message:' can clarify, answer or ask a question without changing the objective. \
+                    On '[Planner] Hold', stop and release all inputs. Audio can carry new instructions.");
+                if continuous {
+                    context.push_str(" The parent manages strategy and may give you several short-term orders at once. \
+                        The directive sets your role and limits. The queue tells you what to do now. \
+                        Handle selection, positioning and timing efficiently. Move to the next feasible item immediately. \
+                        During waits do other queued work. If a prerequisite is pending, check again shortly. \
+                        When the same standing orders arrive with a new queue, replace the remaining priorities. \
+                        Finish any current gesture, check the live screen and skip completed items. \
+                        If an order stops making sense, report what changed and continue other feasible orders. \
+                        Leave changes of plan to the parent. When the queue is exhausted, report once and wait for orders. \
+                        Stop when the task is complete. \
+                        Send reports about significant changes, blockers, questions or completion");
+                } else {
+                    context.push_str(" Report milestones, completion, blockers and questions");
+                }
+                context.push_str(
+                    " to the parent with the prefix [To Planner] in a short status label or text1 ink reply (delivered to the parent without drawing on screen). Never type reports into an app.",
+                );
+                if !continuous {
+                    context.push_str(" If blocked, wait for the parent's answer. When finished, wait for a new directive.");
+                }
+            } else {
+                context.push_str(
+                    " Periodic '[Task Anchor]' and '[Session Refreshed]' messages restate the active goal and recent progress; follow them and continue from the live screen.",
+                );
+            }
+            if let Some(displays) = niri {
+                context.push_str(displays);
+            }
+            if let Some(extra) = opts.context().map(str::trim).filter(|s| !s.is_empty()) {
+                context.push('\n');
+                context.push_str(extra);
+            }
+            if !directed && let Some(notes) = opts.session_context() {
+                context.push_str("\n\nSession notes:\n");
+                context.push_str(notes);
+            }
+            if opts.mode == Mode::Linux && opts.share_hyprland_bindings() && !bindings.is_empty() {
+                if is_niri {
+                    context.push_str("\nNiri shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release.\n");
+                } else {
+                    context.push_str("\nHyprland shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release. Use these labels only as a reference.\n");
+                }
+                context.push_str(bindings);
+            }
+            if opts.mode == Mode::Linux {
+                let apps = desktop_apps_summary();
+                if !apps.is_empty() {
+                    context.push_str(&apps);
+                }
+            }
+            if self.ink {
+                let text_only = opts.ios_text_only();
+                if directed && text_only {
+                    context.push_str(" The only drawing tool is text1. Use it for [To Planner] reports, which go to the parent. Any position works. Do not use pens or the eraser.");
+                } else if directed {
+                    context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for [To Planner] reports (delivered to the parent without drawing on screen).");
+                } else if text_only {
+                    context.push_str(" The only drawing tool is text1. Its text goes to a panel beside the phone and never appears in the video, so any position works. Do not use pens or the eraser.");
+                } else {
+                    context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
+                }
+                if opts.mode == Mode::Ios && !text_only {
+                    context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
+                } else if opts.mode == Mode::Webos {
+                    if !directed && opts.webos_toasts_enabled() {
+                        context.push_str(" The user sees drawings over a live view of the TV on their computer, and brief text1 replies also appear as on-screen toast notifications on the TV.");
+                    } else {
+                        context.push_str(" The user sees drawings over a live view of the TV on their computer, not on the TV itself.");
+                    }
+                }
+                if x11_replies {
+                    context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
+                }
+                if !directed && text_only {
+                    context.push_str(" Answer spoken or typed questions with a brief text1 ink reply.");
+                } else if !directed {
+                    context.push_str(" Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
+                }
+                if opts.has_local_actions() {
+                    opts.actions.describe(&mut context);
+                } else {
+                    context.push_str(" Use text for typing into an app only.");
+                }
+            } else if directed {
+                context.push_str(" Enabled drawing tools: text1. Use text1 only for [To Planner] reports to the parent; they are delivered to the planner without drawing on screen.");
+            }
+            if !self.ink && opts.has_local_actions() {
+                opts.actions.describe(&mut context);
+            }
+            context
+        };
         let mut session = json!({"type":"skydive", "computer":computer, "context":context});
         if !directed && !opts.rollover_resuming() && !opts.prompt().is_empty() {
             session["input"] = json!([{"type":"message","role":"user","content":[{"type":"input_text","text":opts.prompt()}]}]);
@@ -2637,5 +2710,104 @@ mod tests {
             friendly_desktop_app("com.microsoft.VSCode.desktop"),
             "VS Code"
         );
+    }
+
+    #[test]
+    fn custom_system_prompt_supports_inline_file_and_raw_modes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let prompt_file = dir.path().join("skydive_custom.md");
+        std::fs::write(&prompt_file, "FILE-BASED SKYDIVE SYSTEM PROMPT\n")?;
+
+        let screen = Screen {
+            width: 1920,
+            height: 1080,
+            ink: true,
+        };
+        let bindings = "- cmd+enter: Open terminal";
+        let niri = " Active monitor: DP-1.";
+
+        let mut actions = crate::actions::Actions::default();
+        actions.insert(
+            "dms".into(),
+            crate::actions::Action {
+                description: "Open app via DMS".into(),
+                argv: vec!["dms".into(), "run".into()],
+            },
+        );
+
+        // 1. Inline system_prompt with system_prompt_raw = false replaces built-in base
+        //    but retains Niri shortcuts, @ff actions, context, and session_notes.
+        let mut inline_opts = Options::parse_from(["freefall", "--mode", "linux"]);
+        inline_opts.apply_config(&crate::config::ConfigFile {
+            system_prompt: Some("CUSTOM SKYDIVE BASE".into()),
+            system_prompt_raw: false,
+            context: Some("Extra standing context".into()),
+            actions: actions.clone(),
+            ..Default::default()
+        });
+        inline_opts.set_session_context(Some("Temporary note".into()));
+        let inline_session = screen.session_with_bindings(&inline_opts, bindings, Some(niri), false);
+        let inline_ctx = inline_session["context"].as_str().unwrap();
+        assert!(inline_ctx.starts_with("CUSTOM SKYDIVE BASE"));
+        assert!(!inline_ctx.contains("You are controlling a 1920x1080"));
+        assert!(!inline_ctx.contains("Enabled drawing tools:"));
+        assert!(inline_ctx.contains("Active monitor: DP-1."));
+        assert!(inline_ctx.contains("Extra standing context"));
+        assert!(inline_ctx.contains("Session notes:\nTemporary note"));
+        assert!(inline_ctx.contains("Niri shortcuts for this computer."));
+        assert!(inline_ctx.contains("- cmd+enter: Open terminal"));
+        assert!(inline_ctx.contains("@ff dms"));
+        assert_eq!(
+            inline_session["computer"]["drawing"],
+            json!({"supported": ["ink", "annotations.clear"]})
+        );
+
+        // 2. system_prompt_file loads from disk when inline is unset.
+        let mut file_opts = Options::parse_from(["freefall", "--mode", "linux"]);
+        file_opts.apply_config(&crate::config::ConfigFile {
+            system_prompt_file: Some(prompt_file.display().to_string()),
+            system_prompt_raw: false,
+            actions: actions.clone(),
+            ..Default::default()
+        });
+        let file_session = screen.session_with_bindings(&file_opts, bindings, Some(niri), false);
+        let file_ctx = file_session["context"].as_str().unwrap();
+        assert!(file_ctx.starts_with("FILE-BASED SKYDIVE SYSTEM PROMPT"));
+        assert!(file_ctx.contains("- cmd+enter: Open terminal"));
+        assert!(file_ctx.contains("@ff dms"));
+
+        // 3. system_prompt_raw = true sends only custom prompt (+ context if set) without any built-in appends.
+        let mut raw_opts = Options::parse_from(["freefall", "--mode", "linux"]);
+        raw_opts.apply_config(&crate::config::ConfigFile {
+            system_prompt_file: Some(prompt_file.display().to_string()),
+            system_prompt_raw: true,
+            context: Some("Explicit extra context".into()),
+            actions,
+            ..Default::default()
+        });
+        raw_opts.set_session_context(Some("Should not append in raw mode".into()));
+        let raw_session = screen.session_with_bindings(&raw_opts, bindings, Some(niri), false);
+        let raw_ctx = raw_session["context"].as_str().unwrap();
+        assert_eq!(
+            raw_ctx,
+            "FILE-BASED SKYDIVE SYSTEM PROMPT\nExplicit extra context"
+        );
+        assert!(!raw_ctx.contains("Niri shortcuts"));
+        assert!(!raw_ctx.contains("@ff dms"));
+        assert!(!raw_ctx.contains("Session notes:"));
+
+        // 4. system_prompt_raw = true without context sends the prompt verbatim.
+        let mut raw_only = Options::parse_from(["freefall", "--mode", "linux"]);
+        raw_only.apply_config(&crate::config::ConfigFile {
+            system_prompt: Some("VERBATIM ONLY".into()),
+            system_prompt_raw: true,
+            ..Default::default()
+        });
+        let raw_only_session = screen.session_with_bindings(&raw_only, bindings, Some(niri), false);
+        assert_eq!(
+            raw_only_session["context"].as_str().unwrap(),
+            "VERBATIM ONLY"
+        );
+        Ok(())
     }
 }

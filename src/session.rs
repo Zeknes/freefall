@@ -38,7 +38,7 @@ pub use ledger::{
 };
 use ledger::ActivityWatchdog;
 use planner::Planner;
-pub use planner::prepare_planner;
+pub use planner::{planner_system_prompt, prepare_planner};
 
 const ROLLOVER_HOLD: &str =
     "[Planner] Hold. Stop work, release held inputs and wait for a new directive.";

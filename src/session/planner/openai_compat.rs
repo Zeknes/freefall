@@ -15,7 +15,9 @@ use image::{ExtendedColorType, GenericImageView, codecs::jpeg::JpegEncoder, imag
 use reqwest::header;
 use serde_json::{Value, json};
 
-use super::codex::{Arguments, Call, Tool, available_tools, instructions, ledger_patch_schema};
+use super::codex::{
+    Arguments, Call, Tool, available_tools, ledger_patch_schema, resolve_instructions,
+};
 use crate::config::PlannerConfig;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -316,13 +318,20 @@ fn compat_tool_schema(tool: Tool) -> Value {
     })
 }
 
-fn system_prompt(config: &PlannerConfig) -> String {
-    let mut prompt = instructions(config, false);
+pub(super) fn system_prompt(config: &PlannerConfig) -> Result<String> {
+    if let Some(mut custom) = config.resolve_system_prompt()? {
+        if !config.instructions.trim().is_empty() {
+            custom.push_str("\n\nUser's standing planner instructions:\n");
+            custom.push_str(config.instructions.trim());
+        }
+        return Ok(custom);
+    }
+    let mut prompt = resolve_instructions(config, false)?;
     prompt.push_str(
         "\nInvoke exactly one of the provided planner tools. If tool calling is unavailable, \
          return a single raw JSON object with keys `tool`, `memory`, `text`, `queue`, and optional `ledger_patch`.",
     );
-    prompt
+    Ok(prompt)
 }
 
 fn build_request_body(
@@ -332,7 +341,7 @@ fn build_request_body(
     current_jpeg: &[u8],
     prev_jpeg: Option<&[u8]>,
     tool_choice: &str,
-) -> Value {
+) -> Result<Value> {
     let max_width = config.max_image_width.max(320);
     let current_resized = resize_planner_jpeg(current_jpeg, max_width, DEFAULT_CURRENT_QUALITY);
     let current_url = format!(
@@ -366,16 +375,16 @@ fn build_request_body(
     }));
 
     let tool_defs: Vec<Value> = tools.iter().copied().map(compat_tool_schema).collect();
-    json!({
+    Ok(json!({
         "model": config.model,
         "messages": [
-            {"role": "system", "content": system_prompt(config)},
+            {"role": "system", "content": system_prompt(config)?},
             {"role": "user", "content": content}
         ],
         "tools": tool_defs,
         "tool_choice": tool_choice,
         "parallel_tool_calls": false,
-    })
+    }))
 }
 
 fn parse_tool_name(name: &str) -> Result<Tool> {
@@ -567,23 +576,18 @@ impl OpenAiCompat {
         let endpoint = resolve_endpoint(config, yaml_override)?;
         let tools = available_tools(config, context);
 
-        let (status, body) = self
-            .send_once(
-                &endpoint,
-                &build_request_body(config, context, &tools, current_jpeg, prev_jpeg, "required"),
-            )
-            .await?;
+        let req_required =
+            build_request_body(config, context, &tools, current_jpeg, prev_jpeg, "required")?;
+        let (status, body) = self.send_once(&endpoint, &req_required).await?;
 
         // Some OpenAI-compatible gateways reject `tool_choice: "required"` with HTTP 400/422;
         // automatically retry once with `tool_choice: "auto"`.
         let (status, body) = if matches!(status.as_u16(), 400 | 422) {
             let preview = String::from_utf8_lossy(&body).to_ascii_lowercase();
             if preview.contains("tool_choice") || preview.contains("required") {
-                self.send_once(
-                    &endpoint,
-                    &build_request_body(config, context, &tools, current_jpeg, prev_jpeg, "auto"),
-                )
-                .await?
+                let req_auto =
+                    build_request_body(config, context, &tools, current_jpeg, prev_jpeg, "auto")?;
+                self.send_once(&endpoint, &req_auto).await?
             } else {
                 (status, body)
             }

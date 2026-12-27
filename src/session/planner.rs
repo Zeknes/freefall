@@ -119,6 +119,16 @@ fn resolve_provider(config: &PlannerConfig) -> (ResolvedProvider, Option<&'stati
     resolve_provider_with(config, executable("codex").is_some())
 }
 
+pub fn planner_system_prompt(opts: &Options) -> Result<String> {
+    let config = opts.planner_config();
+    let (provider, _) = resolve_provider(&config);
+    match provider {
+        ResolvedProvider::OpenAiCompat => openai_compat::system_prompt(&config),
+        ResolvedProvider::CodexCli => codex::resolve_instructions(&config, true),
+        ResolvedProvider::CodexResponses => codex::resolve_instructions(&config, false),
+    }
+}
+
 #[derive(Default)]
 struct State {
     config: PlannerConfig,

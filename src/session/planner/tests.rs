@@ -1982,6 +1982,91 @@ fn instructions_omit_codex_cli_full_tools_for_non_cli_backends() {
     );
 }
 
+#[test]
+fn planner_custom_system_prompt_overrides_all_three_providers_and_keeps_instructions() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let prompt_file = dir.path().join("planner_system.md");
+    std::fs::write(&prompt_file, "CUSTOM PLANNER FROM FILE\n")?;
+
+    // Inline override across CodexResponses, CodexCli, and OpenAiCompat.
+    let inline = PlannerConfig {
+        enabled: true,
+        mode: PlannerMode::Continuous,
+        tools: PlannerTools::Full,
+        system_prompt: Some("CUSTOM PLANNER INLINE".into()),
+        instructions: "Focus on terminal output.".into(),
+        ..Default::default()
+    };
+    let expected_inline =
+        "CUSTOM PLANNER INLINE\n\nUser's standing planner instructions:\nFocus on terminal output.";
+    assert_eq!(codex::resolve_instructions(&inline, false)?, expected_inline);
+    assert_eq!(codex::resolve_instructions(&inline, true)?, expected_inline);
+    assert_eq!(openai_compat::system_prompt(&inline)?, expected_inline);
+    assert!(
+        !openai_compat::system_prompt(&inline)?
+            .contains("Invoke exactly one of the provided planner tools")
+    );
+
+    // File override across all three providers (without extra instructions).
+    let from_file = PlannerConfig {
+        enabled: true,
+        mode: PlannerMode::Step,
+        tools: PlannerTools::Full,
+        system_prompt_file: Some(prompt_file.display().to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        codex::resolve_instructions(&from_file, false)?,
+        "CUSTOM PLANNER FROM FILE"
+    );
+    assert_eq!(
+        codex::resolve_instructions(&from_file, true)?,
+        "CUSTOM PLANNER FROM FILE"
+    );
+    assert_eq!(
+        openai_compat::system_prompt(&from_file)?,
+        "CUSTOM PLANNER FROM FILE"
+    );
+
+    // Default (no custom system_prompt) remains unchanged for all providers.
+    let default_cfg = PlannerConfig {
+        enabled: true,
+        mode: PlannerMode::Continuous,
+        tools: PlannerTools::Full,
+        ..Default::default()
+    };
+    assert!(
+        codex::resolve_instructions(&default_cfg, false)?
+            .starts_with("You are the parent directing Skydive")
+    );
+    assert!(
+        codex::resolve_instructions(&default_cfg, true)?
+            .contains("You have live web search, shell")
+    );
+    assert!(
+        openai_compat::system_prompt(&default_cfg)?
+            .contains("Invoke exactly one of the provided planner tools")
+    );
+
+    // Public preview helper used by `--print-planner-prompt`.
+    let mut opts = Options::parse_from(["freefall", "--print-planner-prompt"]);
+    opts.apply_config(&crate::config::ConfigFile {
+        planner: Some(PlannerConfig {
+            provider: PlannerProvider::OpenAiCompat,
+            system_prompt_file: Some(prompt_file.display().to_string()),
+            instructions: "Stay concise.".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(
+        planner_system_prompt(&opts)?,
+        "CUSTOM PLANNER FROM FILE\n\nUser's standing planner instructions:\nStay concise."
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn maybe_rotate_agent_zero_disables_turn_rotation() -> Result<()> {

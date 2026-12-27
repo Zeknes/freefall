@@ -268,16 +268,16 @@ pub struct Options {
     #[arg(skip)]
     pub accounts: crate::auth::Accounts,
     /// Check GitHub Releases for a newer Freefall version without installing it.
-    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "install_gnome_extension", "update"])]
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "print_planner_prompt", "install_gnome_extension", "update"])]
     pub check_update: bool,
     /// Download, verify (SHA-256), and install the latest Freefall release.
-    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "install_gnome_extension", "check_update"])]
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "print_planner_prompt", "install_gnome_extension", "check_update"])]
     pub update: bool,
     /// Disable automatic background update checks in --bar (overrides config.toml).
     #[arg(long)]
     pub no_auto_update: bool,
     /// Install the optional GNOME Shell click-through overlay extension.
-    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context"])]
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "print_planner_prompt"])]
     pub install_gnome_extension: bool,
     /// Run an offline click-through ink overlay demo without an account.
     #[arg(long)]
@@ -406,6 +406,9 @@ pub struct Options {
     /// Show the session instructions locally without signaling or sending input.
     #[arg(long, conflicts_with_all = ["login", "probe", "demo"])]
     pub print_context: bool,
+    /// Show the effective parent planner system prompt locally without connecting.
+    #[arg(long, conflicts_with_all = ["login", "probe", "demo", "bar", "ui", "interactive", "print_context"])]
+    pub print_planner_prompt: bool,
     /// Share described Hyprland Super shortcuts in session context (default on Hyprland).
     #[arg(long, conflicts_with = "no_hyprland_bindings")]
     hyprland_bindings: bool,
@@ -494,7 +497,7 @@ pub struct Options {
     /// Delete only this account's local task archive for the chosen mode, then exit.
     #[arg(long, conflicts_with_all = [
         "task_memory", "no_task_memory", "bar", "ui", "probe", "login", "demo", "interactive",
-        "update", "check_update", "print_context", "install_gnome_extension", "wake_word", "prompt"
+        "update", "check_update", "print_context", "print_planner_prompt", "install_gnome_extension", "wake_word", "prompt"
     ])]
     #[cfg_attr(
         any(target_os = "linux", windows),
@@ -536,7 +539,7 @@ pub struct Options {
     #[arg(long, value_enum, help_heading = "Advanced planning")]
     planner_tools: Option<PlannerTools>,
     /// Use local Codex and live search to print a pre-session brief for --prompt, then exit without connecting.
-    #[arg(long, help_heading = "Advanced planning", conflicts_with_all = ["bar", "ui", "interactive", "demo", "login", "probe", "print_context", "install_gnome_extension"])]
+    #[arg(long, help_heading = "Advanced planning", conflicts_with_all = ["bar", "ui", "interactive", "demo", "login", "probe", "print_context", "print_planner_prompt", "install_gnome_extension"])]
     pub planner_prepare: bool,
     /// Reference material for the live planner only. Use --context for information shared with Skydive.
     #[arg(long, help_heading = "Advanced planning", value_name = "TEXT")]
@@ -583,6 +586,7 @@ impl Options {
             || self.ui
             || self.interactive
             || self.print_context
+            || self.print_planner_prompt
             || self.prompt.as_deref().is_some_and(|s| !s.trim().is_empty());
         enabled && !self.no_planner && accepts_text
     }
@@ -891,6 +895,7 @@ impl Options {
             || self.demo
             || self.probe
             || self.login
+            || self.print_planner_prompt
             || self.install_gnome_extension
             || self.check_update
             || self.update
@@ -988,6 +993,14 @@ impl Options {
         self.context
             .as_deref()
             .or(self.loaded_config.context.as_deref())
+    }
+
+    pub fn resolve_system_prompt(&self) -> Result<Option<String>> {
+        self.loaded_config.resolve_system_prompt()
+    }
+
+    pub fn system_prompt_raw(&self) -> bool {
+        self.loaded_config.system_prompt_raw
     }
 
     pub fn session_context(&self) -> Option<&str> {
@@ -1164,6 +1177,9 @@ impl Options {
         }
         self.planner_config().validate()?;
         self.resolved_long_context().validate()?;
+        if self.print_planner_prompt {
+            return Ok(());
+        }
         if self.planner_prepare {
             ensure!(
                 self.prompt.as_deref().is_some_and(|s| !s.trim().is_empty()),
@@ -2515,6 +2531,9 @@ argv = ["uname", "-sm"]
             fps: Some(24.0),
             timeout: Some(180.0),
             context: Some("permanent context".into()),
+            system_prompt: None,
+            system_prompt_file: None,
+            system_prompt_raw: false,
             planner: Some(PlannerConfig {
                 enabled: true,
                 use_audio_settings: true,
@@ -2920,5 +2939,45 @@ argv = ["uname", "-sm"]
         assert!(!non_planner.demo());
         non_planner.set_rollover_resuming(true);
         assert!(!non_planner.demo());
+    }
+
+    #[test]
+    fn print_planner_prompt_flag_loads_config_and_renders_prompt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let prompt_file = dir.path().join("planner.md");
+        std::fs::write(&prompt_file, "Custom planner base from file.\n")?;
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[planner]\nenabled = true\nprovider = \"openai_compat\"\nmodel = \"test-model\"\nsystem_prompt_file = {:?}\ninstructions = \"Always verify visually.\"\n",
+                prompt_file.display().to_string()
+            ),
+        )?;
+
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--print-planner-prompt",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+        opts.validate()?;
+        assert!(opts.print_planner_prompt);
+        assert!(!opts.wake_word_enabled());
+
+        let rendered = crate::session::planner_system_prompt(&opts)?;
+        assert_eq!(
+            rendered,
+            "Custom planner base from file.\n\nUser's standing planner instructions:\nAlways verify visually."
+        );
+
+        for flag in ["--bar", "--print-context", "--demo", "--login", "--probe"] {
+            assert!(
+                Options::try_parse_from(["freefall", "--print-planner-prompt", flag]).is_err(),
+                "--print-planner-prompt should conflict with {flag}"
+            );
+        }
+        Ok(())
     }
 }

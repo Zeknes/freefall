@@ -245,7 +245,8 @@ impl Agent {
         trace: &Trace,
     ) -> Result<Call> {
         if slot.is_none() {
-            *slot = Some(Self::start(config, &instructions(config, true)).await?);
+            let prompt = resolve_instructions(config, true)?;
+            *slot = Some(Self::start(config, &prompt).await?);
         }
         let agent = slot.as_mut().unwrap();
         let tools = available_tools(config, context);

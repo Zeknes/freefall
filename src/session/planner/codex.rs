@@ -407,26 +407,39 @@ impl Call {
     }
 }
 
-pub(super) fn instructions(config: &PlannerConfig, is_codex_cli: bool) -> String {
-    let mut instructions = INSTRUCTIONS.to_owned();
-    instructions.push('\n');
-    instructions.push_str(match config.mode {
-        PlannerMode::Step => STEP,
-        PlannerMode::Continuous => CONTINUOUS,
-    });
-    if is_codex_cli && config.tools == PlannerTools::Full {
-        instructions.push_str("\nThis is a live session. Prioritize the latest shared screen, reports and any \
-            preparation already supplied. Give opening guidance immediately. You have live web search, \
-            shell and configured tools. Use them when useful, especially to resolve a blocker. \
-            Avoid repeating prior research. Leave screen input to Skydive. \
-            Return one structured decision. Use empty text for wait_for_update and update_queue, \
-            and an empty queue except for set_plan and update_queue.");
-    }
+pub(super) fn resolve_instructions(
+    config: &PlannerConfig,
+    is_codex_cli: bool,
+) -> Result<String> {
+    let mut instructions = if let Some(custom) = config.resolve_system_prompt()? {
+        custom
+    } else {
+        let mut builtin = INSTRUCTIONS.to_owned();
+        builtin.push('\n');
+        builtin.push_str(match config.mode {
+            PlannerMode::Step => STEP,
+            PlannerMode::Continuous => CONTINUOUS,
+        });
+        if is_codex_cli && config.tools == PlannerTools::Full {
+            builtin.push_str("\nThis is a live session. Prioritize the latest shared screen, reports and any \
+                preparation already supplied. Give opening guidance immediately. You have live web search, \
+                shell and configured tools. Use them when useful, especially to resolve a blocker. \
+                Avoid repeating prior research. Leave screen input to Skydive. \
+                Return one structured decision. Use empty text for wait_for_update and update_queue, \
+                and an empty queue except for set_plan and update_queue.");
+        }
+        builtin
+    };
     if !config.instructions.trim().is_empty() {
         instructions.push_str("\n\nUser's standing planner instructions:\n");
         instructions.push_str(config.instructions.trim());
     }
-    instructions
+    Ok(instructions)
+}
+
+#[cfg(test)]
+pub(super) fn instructions(config: &PlannerConfig, is_codex_cli: bool) -> String {
+    resolve_instructions(config, is_codex_cli).expect("valid test planner instructions")
 }
 
 pub(super) fn available_tools(config: &PlannerConfig, context: &Value) -> Vec<Tool> {
@@ -452,7 +465,7 @@ fn request(
     mut input: Vec<Value>,
     jpeg: &[u8],
     prev_jpeg: Option<&[u8]>,
-) -> Value {
+) -> Result<Value> {
     let resized = resize_planner_jpeg(jpeg, config.max_image_width.max(320), 75);
     let image = format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&resized));
     let mut content = vec![
@@ -476,7 +489,7 @@ fn request(
     input.push(json!({"role":"user","content":content}));
     let mut request = json!({
         "model": config.model,
-        "instructions": instructions(config, false),
+        "instructions": resolve_instructions(config, false)?,
         "store": false,
         "stream": true,
         "tools": available_tools(config, context).into_iter().map(Tool::schema).collect::<Vec<_>>(),
@@ -489,7 +502,7 @@ fn request(
     if let Some(tier) = config.request_service_tier() {
         request["service_tier"] = json!(tier);
     }
-    request
+    Ok(request)
 }
 
 #[derive(Default)]
@@ -515,10 +528,11 @@ impl Codex {
         let endpoint = ENDPOINT;
         #[cfg(test)]
         let endpoint = self.endpoint.as_deref().unwrap_or(endpoint);
+        let body_json = request(config, context, exchange, jpeg, prev_jpeg)?;
         let mut response = client
             .post(endpoint)
             .header(header::ACCEPT, "text/event-stream")
-            .json(&request(config, context, exchange, jpeg, prev_jpeg))
+            .json(&body_json)
             .send()
             .await
             .context("Planner request failed")?;
