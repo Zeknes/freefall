@@ -81,6 +81,22 @@ const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_RESIZE_RETRIES: u8 = 20;
 const MAX_DISCLOSURE_ANIMATION_SECS: f32 = 0.15;
 
+/// Resolve the corner radius for the floating bar window.
+///
+/// Niri paints its global `focus-ring` as a solid rounded backdrop behind
+/// windows by default (`draw-border-with-background` defaults to true) and has
+/// no runtime IPC action to disable it per window. Defaulting to `0` on Niri
+/// avoids transparent corner triangles that would expose the focus-ring behind
+/// a pill; Niri's own `geometry-corner-radius` + `clip-to-geometry` then rounds
+/// the bar cleanly. An explicit `bar_corner_radius` in config always wins.
+fn effective_bar_corner_radius(explicit: Option<u8>, compositor: Compositor) -> u8 {
+    match explicit {
+        Some(radius) => radius.min(crate::config::MAX_BAR_CORNER_RADIUS),
+        None if compositor == Compositor::Niri => 0,
+        None => crate::config::MAX_BAR_CORNER_RADIUS,
+    }
+}
+
 fn prompt_id() -> egui::Id {
     egui::Id::unique("bar_prompt")
 }
@@ -841,6 +857,7 @@ pub struct SettingsEditor {
     base_config: ConfigFile,
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
+    pub bar_corner_radius: Option<u8>,
     pub close_to_tray: bool,
     windows_show_hotkey: Option<String>,
     windows_stop_hotkey: Option<String>,
@@ -912,6 +929,7 @@ impl SettingsEditor {
             loaded_from: source,
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
+            bar_corner_radius: cfg.bar_corner_radius,
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
             windows_show_hotkey: cfg.windows_show_hotkey.clone(),
             windows_stop_hotkey: cfg.windows_stop_hotkey.clone(),
@@ -1061,7 +1079,7 @@ impl SettingsEditor {
         };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
-            bar_corner_radius: base.bar_corner_radius,
+            bar_corner_radius: self.bar_corner_radius,
             windows_show_hotkey: self.windows_show_hotkey.clone(),
             windows_stop_hotkey: self.windows_stop_hotkey.clone(),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
@@ -5162,15 +5180,28 @@ impl BarApp {
         }
     }
 
+    fn effective_corner_radius(&self) -> u8 {
+        effective_bar_corner_radius(
+            self.state.base_opts.explicit_bar_corner_radius(),
+            self.state.compositor,
+        )
+    }
+
     fn panel_frame(&self) -> Frame {
+        let radius = self.effective_corner_radius();
+        let (fill, stroke_color) = if radius == 0 {
+            (self.palette.panel, self.palette.border)
+        } else {
+            (self.palette.panel_surface(), self.palette.panel_rim())
+        };
         Frame::new()
-            .fill(self.palette.panel)
-            .stroke(Stroke::new(1.0, self.palette.border))
-            .corner_radius(CornerRadius::same(self.state.base_opts.bar_corner_radius()))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke_color))
+            .corner_radius(CornerRadius::same(radius))
             .inner_margin(if self.state.expanded {
                 Margin::symmetric(14, 12)
             } else {
-                Margin::symmetric(8, 8)
+                Margin::symmetric(10, 8)
             })
     }
 
@@ -5415,8 +5446,9 @@ impl BarApp {
             ctx.request_repaint();
         }
 
-        let (divider, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
-        ui.painter().rect_filled(divider, 0.0, p.border);
+        let (divider, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+        ui.painter()
+            .rect_filled(divider, 0.0, p.border.gamma_multiply(0.75));
 
         let session = primary_session_button(ui, &p, &self.state);
         // A double-click on Stop must not start a new session.
@@ -5472,13 +5504,17 @@ impl BarApp {
         } else {
             hint
         };
-        // Collapsed, the prompt is plain text in the pill. Expanded, it sits on a soft field.
+        // Collapsed, the prompt is plain text in the bar. Expanded, it sits in a recessed field.
         // Use an explicit frameless Frame rather than zeroing visuals.selection.stroke, which
         // egui also uses as the foreground color for selected text.
-        let field_fill = if self.state.expanded {
-            p.surface
+        let (field_fill, field_stroke, field_radius) = if self.state.expanded {
+            (
+                p.input,
+                Stroke::new(1.0, p.border.gamma_multiply(0.8)),
+                CornerRadius::same(16),
+            )
         } else {
-            p.panel
+            (Color32::TRANSPARENT, Stroke::NONE, CornerRadius::same(16))
         };
         let keep_focus = std::mem::take(&mut self.keep_prompt_focus);
         let prev_surrender = keep_focus.then(|| {
@@ -5500,7 +5536,8 @@ impl BarApp {
                 .frame(
                     Frame::new()
                         .fill(field_fill)
-                        .corner_radius(CornerRadius::same(16))
+                        .stroke(field_stroke)
+                        .corner_radius(field_radius)
                         .inner_margin(Margin::symmetric(12, 7)),
                 ),
         );
@@ -5753,7 +5790,8 @@ impl BarApp {
         let session_active = self.state.is_active();
         Frame::new()
             .fill(p.log_bg)
-            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, p.border.gamma_multiply(0.65)))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
@@ -6026,7 +6064,8 @@ impl BarApp {
         let sign_in = self.state.sign_in.clone();
         Frame::new()
             .fill(p.log_bg)
-            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, p.border.gamma_multiply(0.65)))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -6793,7 +6832,8 @@ impl BarApp {
 
         Frame::new()
             .fill(p.log_bg)
-            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, p.border.gamma_multiply(0.65)))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -6988,7 +7028,8 @@ impl BarApp {
 
         Frame::new()
             .fill(p.log_bg)
-            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, p.border.gamma_multiply(0.65)))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
@@ -7438,6 +7479,29 @@ impl BarApp {
                 draw_reasoning(ui, &mut s.reasoning_effort, save_immediate, true);
             });
         }
+        ui.horizontal(|ui| {
+            row_label(ui, p, "Corners");
+            segmented(ui, p, |ui| {
+                for (radius, label) in [
+                    (None, "Auto"),
+                    (Some(0), "Square"),
+                    (Some(12), "Soft"),
+                    (Some(crate::config::MAX_BAR_CORNER_RADIUS), "Pill"),
+                ] {
+                    let tint = if s.bar_corner_radius == radius {
+                        p.segment_on()
+                    } else {
+                        p.segment_off()
+                    };
+                    if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT).clicked()
+                        && s.bar_corner_radius != radius
+                    {
+                        s.bar_corner_radius = radius;
+                        *save_immediate = true;
+                    }
+                }
+            });
+        });
 
         if is_windows_mode {
             use crate::config::ActionSpeed;
@@ -9196,51 +9260,64 @@ struct Palette {
 impl Palette {
     const LIGHT: Self = Self {
         dark: false,
-        panel: Color32::from_rgb(252, 252, 251),
-        surface: Color32::from_rgb(238, 238, 236),
+        panel: Color32::from_rgb(250, 250, 252),
+        surface: Color32::from_rgb(238, 240, 245),
         raised: Color32::WHITE,
-        input: Color32::from_rgb(238, 238, 236),
-        border: Color32::from_rgb(226, 226, 223),
-        text: Color32::from_rgb(17, 17, 19),
-        muted: Color32::from_rgb(85, 85, 91),
-        faint: Color32::from_rgb(112, 112, 119),
-        primary: Color32::from_rgb(17, 17, 19),
-        on_primary: Color32::from_rgb(250, 250, 250),
-        accent: Color32::from_rgb(17, 17, 19),
-        accent_bg: Color32::from_rgb(230, 230, 227),
+        input: Color32::from_rgb(241, 243, 247),
+        border: Color32::from_rgb(219, 222, 230),
+        text: Color32::from_rgb(20, 22, 28),
+        muted: Color32::from_rgb(86, 92, 106),
+        faint: Color32::from_rgb(122, 128, 142),
+        primary: Color32::from_rgb(47, 107, 235),
+        on_primary: Color32::WHITE,
+        accent: Color32::from_rgb(47, 107, 235),
+        accent_bg: Color32::from_rgb(232, 240, 254),
         ok: Color32::from_rgb(20, 128, 68),
         ok_bg: Color32::from_rgb(222, 243, 230),
-        amber: Color32::from_rgb(170, 90, 0),
-        warn_bg: Color32::from_rgb(252, 240, 216),
-        red: Color32::from_rgb(208, 48, 48),
-        red_text: Color32::from_rgb(180, 34, 34),
-        err_bg: Color32::from_rgb(251, 230, 230),
-        log_bg: Color32::from_rgb(244, 244, 242),
+        amber: Color32::from_rgb(176, 94, 0),
+        warn_bg: Color32::from_rgb(252, 241, 218),
+        red: Color32::from_rgb(212, 54, 66),
+        red_text: Color32::from_rgb(184, 36, 48),
+        err_bg: Color32::from_rgb(252, 232, 234),
+        log_bg: Color32::from_rgb(243, 244, 248),
     };
 
     const DARK: Self = Self {
         dark: true,
-        panel: Color32::from_rgb(17, 17, 19),
-        surface: Color32::from_rgb(38, 38, 41),
-        raised: Color32::from_rgb(58, 58, 63),
-        input: Color32::from_rgb(38, 38, 41),
-        border: Color32::from_rgb(44, 44, 48),
-        text: Color32::from_rgb(244, 244, 245),
-        muted: Color32::from_rgb(176, 176, 182),
-        faint: Color32::from_rgb(140, 140, 147),
-        primary: Color32::from_rgb(244, 244, 245),
-        on_primary: Color32::from_rgb(17, 17, 19),
-        accent: Color32::from_rgb(244, 244, 245),
-        accent_bg: Color32::from_rgb(50, 50, 54),
-        ok: Color32::from_rgb(95, 211, 138),
-        ok_bg: Color32::from_rgb(20, 48, 32),
-        amber: Color32::from_rgb(236, 168, 72),
-        warn_bg: Color32::from_rgb(56, 38, 16),
-        red: Color32::from_rgb(206, 60, 60),
-        red_text: Color32::from_rgb(250, 142, 142),
-        err_bg: Color32::from_rgb(62, 24, 24),
-        log_bg: Color32::from_rgb(10, 10, 12),
+        panel: Color32::from_rgb(24, 25, 31),
+        surface: Color32::from_rgb(38, 40, 49),
+        raised: Color32::from_rgb(53, 56, 68),
+        input: Color32::from_rgb(31, 33, 41),
+        border: Color32::from_rgb(56, 59, 72),
+        text: Color32::from_rgb(242, 244, 248),
+        muted: Color32::from_rgb(163, 169, 184),
+        faint: Color32::from_rgb(112, 118, 136),
+        primary: Color32::from_rgb(76, 130, 251),
+        on_primary: Color32::WHITE,
+        accent: Color32::from_rgb(122, 168, 255),
+        accent_bg: Color32::from_rgb(31, 44, 72),
+        ok: Color32::from_rgb(74, 222, 128),
+        ok_bg: Color32::from_rgb(20, 48, 34),
+        amber: Color32::from_rgb(245, 183, 76),
+        warn_bg: Color32::from_rgb(54, 38, 16),
+        red: Color32::from_rgb(224, 78, 92),
+        red_text: Color32::from_rgb(255, 146, 156),
+        err_bg: Color32::from_rgb(58, 23, 28),
+        log_bg: Color32::from_rgb(17, 18, 23),
     };
+
+    fn panel_surface(&self) -> Color32 {
+        let alpha = if self.dark { 240 } else { 246 };
+        Color32::from_rgba_unmultiplied(self.panel.r(), self.panel.g(), self.panel.b(), alpha)
+    }
+
+    fn panel_rim(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 26)
+        }
+    }
 
     fn for_theme(theme: BarTheme) -> Self {
         match theme {
@@ -10151,6 +10228,7 @@ fn round_button_enabled(
 fn segmented<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     Frame::new()
         .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border.gamma_multiply(0.5)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
@@ -10292,8 +10370,8 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
 
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.state.base_opts.bar_corner_radius() == 0 {
-            return self.palette.border.to_normalized_gamma_f32();
+        if self.effective_corner_radius() == 0 {
+            return self.palette.panel.to_normalized_gamma_f32();
         }
         // Blend the antialiased edge inside the region against the panel stroke.
         #[cfg(windows)]
@@ -10426,7 +10504,7 @@ impl eframe::App for BarApp {
         self.keep_prompt_focus = false;
         #[cfg(windows)]
         self.windows_region
-            .sync(_frame, &ctx, self.state.base_opts.bar_corner_radius());
+            .sync(_frame, &ctx, self.effective_corner_radius());
         let panel_frame = self.panel_frame();
         let chrome_height = panel_frame.total_margin().sum().y;
 
@@ -10666,7 +10744,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 app.windows_region.sync_initial(
                     window,
                     cc.egui_ctx.pixels_per_point(),
-                    app.state.base_opts.bar_corner_radius(),
+                    app.effective_corner_radius(),
                 );
             }
             Ok(Box::new(app))
@@ -11358,7 +11436,7 @@ mod tests {
         assert!(!state.mic);
 
         // Edit settings across tabs and save.
-        state.settings.bar_theme = BarTheme::Dark;
+        state.settings.bar_theme = BarTheme::Light;
         state.settings.reasoning_effort = "medium".into();
         state.settings.fps = 15.0;
         state.settings.timeout_text = "120".into();
@@ -11389,7 +11467,7 @@ mod tests {
         // Apply live to bar state and verify both live state and persisted TOML.
         let action = state.apply_saved_config(&saved);
         assert!(matches!(action, BarAction::ApplyConfig(_)));
-        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Light);
         assert_eq!(state.base_opts.reasoning_effort(), "medium");
         assert!((state.base_opts.fps() - 15.0).abs() < 1e-6);
         assert!(state.mic);
@@ -11407,7 +11485,7 @@ mod tests {
             config_path.to_str().unwrap(),
         ]);
         reloaded_opts.load_session_config()?;
-        assert_eq!(reloaded_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(reloaded_opts.bar_theme(), BarTheme::Light);
         assert_eq!(reloaded_opts.bar_corner_radius(), 0);
         assert_eq!(reloaded_opts.portal_input(), PortalInputMode::Dbus);
         assert_eq!(reloaded_opts.reasoning_effort(), "medium");
@@ -11436,7 +11514,7 @@ mod tests {
             .expect("reload should succeed");
         assert_eq!(state.settings.status, SaveStatus::Clean);
         assert_eq!(state.settings.timeout_text, "120");
-        assert_eq!(reloaded.bar_theme, Some(BarTheme::Dark));
+        assert_eq!(reloaded.bar_theme, Some(BarTheme::Light));
         Ok(())
     }
 
@@ -11700,7 +11778,7 @@ mod tests {
         let mut state = BarState::new(opts);
 
         // Settings editor starts from persistent defaults, never one-shot CLI flags.
-        assert_eq!(state.settings.bar_theme, BarTheme::Light);
+        assert_eq!(state.settings.bar_theme, BarTheme::Dark);
         assert_eq!(state.settings.context, "");
         assert!(state.settings.mic);
         assert!(state.settings.overlay);
@@ -11712,14 +11790,14 @@ mod tests {
         assert_eq!(state.base_opts.context(), Some("ONESHOT DO NOT SAVE"));
         assert_eq!(state.base_opts.portal_input(), PortalInputMode::Eis);
 
-        // Toggle Dark and autosave to isolated XDG config.toml.
-        state.settings.bar_theme = BarTheme::Dark;
-        let saved = state.settings.save_now().expect("dark theme should save");
+        // Toggle Light and autosave to isolated XDG config.toml.
+        state.settings.bar_theme = BarTheme::Light;
+        let saved = state.settings.save_now().expect("light theme should save");
         let config_path = dir.path().join("freefall").join("config.toml");
         assert_eq!(state.settings.path.as_deref(), Some(config_path.as_path()));
 
         let raw = std::fs::read_to_string(&config_path)?;
-        assert!(raw.contains("bar_theme = \"dark\""));
+        assert!(raw.contains("bar_theme = \"light\""));
         assert!(!raw.contains("ONESHOT"));
         assert!(!raw.contains("context"));
         assert!(!raw.contains("mic"));
@@ -11729,14 +11807,14 @@ mod tests {
         assert_eq!(
             ConfigFile::load_from_path(&config_path)?,
             ConfigFile {
-                bar_theme: Some(BarTheme::Dark),
+                bar_theme: Some(BarTheme::Light),
                 ..Default::default()
             }
         );
 
-        // Apply saved config: non-overridden Dark theme applies live, while CLI flags stay active.
+        // Apply saved config: non-overridden Light theme applies live, while CLI flags stay active.
         state.apply_saved_config(&saved);
-        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Light);
         assert!(!state.base_opts.mic());
         assert!(!state.mic);
         assert!(!state.base_opts.overlay());
@@ -11760,7 +11838,7 @@ mod tests {
         // Next session without CLI flags gets only the saved theme, not any CLI override.
         let mut next = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
         next.load_session_config_in(Some(dir.path()))?;
-        assert_eq!(next.bar_theme(), BarTheme::Dark);
+        assert_eq!(next.bar_theme(), BarTheme::Light);
         assert_eq!(next.context(), None);
         assert_eq!(next.mic(), crate::options::default_mic_available());
         assert!(next.overlay());
@@ -11798,16 +11876,16 @@ mod tests {
             Arc::new(Mutex::new(None)),
         );
 
-        // Unrelated autosave (toggling Dark) must preserve wake_word = true on disk
+        // Unrelated autosave (toggling Light) must preserve wake_word = true on disk
         // without starting the listener under --no-wake-word.
-        state.settings.bar_theme = BarTheme::Dark;
+        state.settings.bar_theme = BarTheme::Light;
         let saved = state.settings.save_now().expect("autosave should succeed");
         let action = state.apply_saved_config(&saved);
-        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Light);
         assert!(!state.base_opts.wake_word_enabled());
         assert!(!state.wake_word);
         let raw = std::fs::read_to_string(&config_path)?;
-        assert!(raw.contains("bar_theme = \"dark\""));
+        assert!(raw.contains("bar_theme = \"light\""));
         assert!(raw.contains("wake_word = true"));
         action_tx.send(action).unwrap();
 
@@ -11846,7 +11924,7 @@ mod tests {
         let mut next = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
         next.load_session_config_in(Some(dir.path()))?;
         assert!(next.wake_word_enabled());
-        assert_eq!(next.bar_theme(), BarTheme::Dark);
+        assert_eq!(next.bar_theme(), BarTheme::Light);
         Ok(())
     }
 
@@ -11886,7 +11964,7 @@ mod tests {
             "linux",
             "--bar",
             "--bar-theme",
-            "light",
+            "dark",
             "--context",
             "PRIVATE CLI CONTEXT",
             "--hyprland-bindings",
@@ -11940,7 +12018,7 @@ mod tests {
         assert_eq!(state.settings.actions.len(), 1);
 
         // Edit theme, reasoning effort, and add a custom action -> saves to config.toml.
-        state.settings.bar_theme = BarTheme::Dark;
+        state.settings.bar_theme = BarTheme::Light;
         state.settings.reasoning_effort = "medium".into();
         state.settings.action_name = "date".into();
         state.settings.action_description = "Show date".into();
@@ -11966,7 +12044,7 @@ mod tests {
             on_disk.ios_wda_url.as_deref(),
             Some("http://127.0.0.1:8100")
         );
-        assert_eq!(on_disk.bar_theme, Some(BarTheme::Dark));
+        assert_eq!(on_disk.bar_theme, Some(BarTheme::Light));
         assert_eq!(on_disk.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(on_disk.context.as_deref(), Some("Keep permanent context"));
         assert_eq!(on_disk.hyprland_bindings, Some(false));
@@ -11978,7 +12056,7 @@ mod tests {
 
         // Live session preserves all CLI overrides while picking up new @ff actions.
         state.apply_saved_config(&saved);
-        assert_eq!(state.base_opts.bar_theme(), BarTheme::Light);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
         assert_eq!(state.base_opts.context(), Some("PRIVATE CLI CONTEXT"));
         assert!(state.base_opts.share_hyprland_bindings());
         assert_eq!(state.base_opts.portal_input(), PortalInputMode::Eis);
@@ -12001,7 +12079,7 @@ mod tests {
             .reload_from_path(state.base_opts.resolve_reload_path())
             .expect("reload should find config.toml");
         state.apply_saved_config(&reloaded);
-        assert_eq!(state.base_opts.bar_theme(), BarTheme::Light);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
         assert_eq!(state.base_opts.context(), Some("PRIVATE CLI CONTEXT"));
         assert_eq!(
             state.settings.loaded_from.as_deref(),
@@ -12011,7 +12089,7 @@ mod tests {
         // Next session without CLI flags loads config.toml (shadowing legacy session.json).
         let mut next = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
         next.load_session_config_in(Some(dir.path()))?;
-        assert_eq!(next.bar_theme(), BarTheme::Dark);
+        assert_eq!(next.bar_theme(), BarTheme::Light);
         assert_eq!(next.reasoning_effort(), "medium");
         assert_eq!(next.context(), Some("Keep permanent context"));
         assert!(!next.share_hyprland_bindings());
@@ -14053,6 +14131,7 @@ mod tests {
                 let mut opts = Options::parse_from(["freefall", "--bar"]);
                 opts.loaded_config.bar_theme = Some(theme);
                 let (mut app, _actions) = test_bar_app(&ctx, opts);
+                app.state.compositor = Compositor::Hyprland;
                 configure_visuals(&ctx, &app.palette);
                 app.state.expanded = expanded;
                 let palette = Palette::for_theme(theme);
@@ -14065,22 +14144,64 @@ mod tests {
                         egui::Shape::Rect(rect) => Some(rect),
                         _ => None,
                     });
+                    let (expected_fill, expected_stroke) = if expected == 0 {
+                        (palette.panel, palette.border)
+                    } else {
+                        (palette.panel_surface(), palette.panel_rim())
+                    };
                     let shell = rects
-                        .find(|r| r.rect.min == Pos2::ZERO && r.fill == palette.panel)
+                        .find(|r| r.rect.min == Pos2::ZERO && r.fill == expected_fill)
                         .expect("bar background");
                     assert_eq!(shell.corner_radius, CornerRadius::same(expected));
-                    assert_eq!(shell.stroke, Stroke::new(1.0, palette.border));
+                    assert_eq!(shell.stroke, Stroke::new(1.0, expected_stroke));
                     assert_eq!(shell.stroke_kind, StrokeKind::Inside);
-                    let prompt = ctx.read_response(prompt_id()).expect("prompt").rect;
-                    let field = rects
-                        .find(|r| r.rect.contains(prompt.center()))
-                        .expect("prompt field");
-                    assert_eq!(field.corner_radius, CornerRadius::same(16));
+                    if expanded {
+                        let prompt = ctx.read_response(prompt_id()).expect("prompt").rect;
+                        let field = rects
+                            .find(|r| r.rect.contains(prompt.center()))
+                            .expect("prompt field");
+                        assert_eq!(field.corner_radius, CornerRadius::same(16));
+                    }
                     let clear = eframe::App::clear_color(&app, &ctx.global_style().visuals);
                     assert_eq!(clear[3], if expected == 0 { 1.0 } else { 0.0 });
                 }
             }
         }
+    }
+
+    #[test]
+    fn niri_defaults_to_opaque_zero_corner_radius_and_honors_explicit_override() {
+        assert_eq!(effective_bar_corner_radius(None, Compositor::Niri), 0);
+        assert_eq!(
+            effective_bar_corner_radius(None, Compositor::Hyprland),
+            crate::config::MAX_BAR_CORNER_RADIUS
+        );
+        assert_eq!(
+            effective_bar_corner_radius(None, Compositor::Windows),
+            crate::config::MAX_BAR_CORNER_RADIUS
+        );
+        assert_eq!(effective_bar_corner_radius(Some(25), Compositor::Niri), 25);
+        assert_eq!(effective_bar_corner_radius(Some(12), Compositor::Niri), 12);
+
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let (mut app, _actions) = test_bar_app(&ctx, opts);
+        app.state.compositor = Compositor::Niri;
+        assert_eq!(app.state.base_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(app.effective_corner_radius(), 0);
+        let frame = app.panel_frame();
+        assert_eq!(frame.corner_radius, CornerRadius::same(0));
+        assert_eq!(frame.fill.a(), 255);
+        let clear = eframe::App::clear_color(&app, &ctx.global_style().visuals);
+        assert_eq!(clear[3], 1.0);
+
+        let mut cfg = app.state.base_opts.loaded_config.clone();
+        cfg.bar_corner_radius = Some(25);
+        app.apply_saved_config(&ctx, &cfg);
+        assert_eq!(app.effective_corner_radius(), 25);
+        let pill_frame = app.panel_frame();
+        assert_eq!(pill_frame.corner_radius, CornerRadius::same(25));
+        assert!(pill_frame.fill.a() < 255);
     }
 
     #[test]

@@ -243,8 +243,8 @@ pub enum PortalInputMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum BarTheme {
-    #[default]
     Light,
+    #[default]
     Dark,
 }
 
@@ -945,6 +945,10 @@ impl Options {
         self.loaded_config
             .bar_corner_radius
             .unwrap_or(crate::config::MAX_BAR_CORNER_RADIUS)
+    }
+
+    pub fn explicit_bar_corner_radius(&self) -> Option<u8> {
+        self.loaded_config.bar_corner_radius
     }
 
     pub fn close_to_tray(&self) -> bool {
