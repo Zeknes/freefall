@@ -220,19 +220,17 @@ fn redirect_stream_to_null(stream: Stream) -> io::Result<()> {
 fn is_fd_broken_or_invalid(fd: rustix::fd::BorrowedFd<'_>) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    let mut fds = [PollFd::new(&fd, PollFlags::empty())];
+    #[cfg(target_os = "linux")]
+    let (events, broken_flags) = (PollFlags::empty(), PollFlags::ERR | PollFlags::NVAL);
+    #[cfg(not(target_os = "linux"))]
+    let (events, broken_flags) = (PollFlags::OUT, PollFlags::ERR | PollFlags::HUP);
+    let mut fds = [PollFd::new(&fd, events)];
     let zero = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     match poll(&mut fds, Some(&zero)) {
-        Ok(_) => {
-            #[cfg(target_os = "linux")]
-            let broken_flags = PollFlags::ERR | PollFlags::NVAL;
-            #[cfg(not(target_os = "linux"))]
-            let broken_flags = PollFlags::ERR;
-            fds[0].revents().intersects(broken_flags)
-        }
+        Ok(_) => fds[0].revents().intersects(broken_flags),
         Err(_) => false,
     }
 }
