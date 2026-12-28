@@ -1,6 +1,6 @@
 # Maintainer: Ivan Malison <IvanMalison@gmail.com>
 pkgname=freefall-bin
-pkgver=0.19.0
+pkgver=0.20.0
 pkgrel=1
 pkgdesc='Native Linux WebRTC client and click-through ink overlay for OpenAI Skydive'
 arch=('x86_64')
@@ -43,4 +43,5 @@ package() {
   install -Dm644 README.md "${pkgdir}/usr/share/doc/freefall/README.md"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 Inter-LICENSE.txt "${pkgdir}/usr/share/licenses/${pkgname}/Inter-LICENSE.txt"
+  install -Dm644 KaTeX-fonts-LICENSE.txt "${pkgdir}/usr/share/licenses/${pkgname}/KaTeX-fonts-LICENSE.txt"
 }

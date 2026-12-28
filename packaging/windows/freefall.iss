@@ -6,10 +6,10 @@
 ; install directory to PATH with clean removal on uninstall.
 
 #ifndef AppVersion
-  #define AppVersion "0.19.0"
+  #define AppVersion "0.20.0"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.19.0.0"
+  #define NumericVersion "0.20.0.0"
 #endif
 #ifndef BinDir
   #define BinDir "..\..\target\x86_64-pc-windows-msvc\release"
@@ -71,6 +71,7 @@ Source: "{#BinDir}\freefall-rtc.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\src\brand\inter\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\src\ink\KaTeX-fonts-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; Launch freefall.exe with no arguments so windows_desktop_launch() detaches
