@@ -2103,6 +2103,152 @@ async fn maybe_rotate_agent_zero_disables_turn_rotation() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn voice_standby_permits_idle_commands_and_keeps_session_open_on_stop() -> Result<()> {
+    let mut opts = Options::parse_from(["freefall", "--bar", "--planner"]);
+    opts.apply_config(&crate::config::ConfigFile {
+        planner: Some(PlannerConfig {
+            enabled: true,
+            mode: PlannerMode::Step,
+            use_audio_settings: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    session.freshness.record_delivery(0);
+    let planner = session.planner.as_ref().unwrap();
+
+    // Idle with audio enabled: ready for voice or a typed goal, permits commands without a directive.
+    assert_eq!(planner.status(), "Ready for voice or a typed goal.");
+    assert!(planner.in_voice_standby());
+    assert!(planner.permits(None));
+
+    // Pausing still blocks standby actions; resuming restores standby.
+    session.submit_text("/planner pause").await?;
+    assert!(!planner.in_voice_standby());
+    assert!(!planner.permits(None));
+    session.submit_text("/planner resume").await?;
+    assert!(planner.in_voice_standby());
+    assert!(planner.permits(None));
+
+    // Run a spoken turn (click + text1 reply + computer.stop) while Planner has no typed goal:
+    // all succeed, computer.stop does NOT end the session or pause Planner, and a second turn runs.
+    let (tx, rx) = mpsc::channel(4);
+    let mut receive = Box::pin(session.receive(events, tx));
+    incoming(&peer, json!({"type":"session.created"})).await?;
+    incoming(
+        &peer,
+        json!({"type":"computer.commands","updates":[
+            {"op":"ready","command_id":"v1","command":{"type":"computer.click","x":960,"y":480}},
+            {"op":"ready","command_id":"v2","command":{"type":"computer.ink","tool":"text1","text":"Opening browser","points":[[64,32]]}},
+            {"op":"ready","command_id":"v3","command":{"type":"computer.stop"}}
+        ]}),
+    )
+    .await?;
+    incoming(
+        &peer,
+        json!({"type":"computer.commands","updates":[
+            {"op":"ready","command_id":"v4","command":{"type":"computer.click","x":310,"y":360}}
+        ]}),
+    )
+    .await?;
+    assert!(futures_util::poll!(&mut receive).is_pending());
+    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+    receive.await?;
+    session.commands(&mut backend, rx, false).await?;
+
+    let first_ack = next_event(&mut peer).await?;
+    assert_eq!(first_ack["results"][0]["status"], "succeeded");
+    assert_eq!(first_ack["results"][1]["status"], "succeeded");
+    assert_eq!(first_ack["results"][2]["status"], "succeeded");
+    let second_ack = next_event(&mut peer).await?;
+    assert_eq!(second_ack["results"][0]["status"], "succeeded");
+    assert!(!planner.is_paused());
+    assert!(planner.in_voice_standby());
+
+    // Once a typed goal is submitted, Planner leaves voice standby and enforces the directive gate.
+    session.submit_text("Organize downloads").await?;
+    assert!(!planner.in_voice_standby());
+    assert!(!planner.permits(None));
+    let call = codex::decode(response("set_directive", "", "Click target").as_bytes())?;
+    let event = planner.apply(call, 0, 0)?.event.unwrap();
+    let dir_id = event["event_id"].as_str().unwrap().to_owned();
+    assert!(!planner.permits(Some(&dir_id)));
+    assert!(planner.accepted(&dir_id));
+    assert!(planner.permits(Some(&dir_id)));
+    assert!(!planner.permits(None));
+
+    // Finishing the typed task returns to voice standby, while stale directive IDs remain rejected.
+    let done = codex::decode(response("finish_task", "All done", "All done").as_bytes())?;
+    planner.apply(done, 0, 0)?;
+    assert!(planner.in_voice_standby());
+    assert!(planner.permits(None));
+    assert!(!planner.permits(Some(&dir_id)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_planner_allows_text1_replies_but_blocks_desktop_actions_and_paused_replies()
+-> Result<()> {
+    let opts = Options::parse_from(["freefall", "--bar", "--planner"]);
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    session.freshness.record_delivery(0);
+    let planner = session.planner.as_ref().unwrap();
+    assert_eq!(planner.status(), "Waiting for a typed goal.");
+    assert!(!planner.in_voice_standby());
+    assert!(!planner.permits(None));
+
+    let (tx, rx) = mpsc::channel(4);
+    let mut receive = Box::pin(session.receive(events, tx));
+    incoming(&peer, json!({"type":"session.created"})).await?;
+    incoming(
+        &peer,
+        json!({"type":"computer.commands","updates":[
+            {"op":"ready","command_id":"act","command":{"type":"computer.click","x":960,"y":480}},
+            {"op":"ready","command_id":"reply","command":{"type":"computer.ink","tool":"text1","text":"Waiting for a goal","points":[[64,32]]}},
+            {"op":"ready","command_id":"pen","command":{"type":"computer.ink","tool":"pen","points":[[10,10],[50,50]]}}
+        ]}),
+    )
+    .await?;
+    assert!(futures_util::poll!(&mut receive).is_pending());
+    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+    receive.await?;
+    session.commands(&mut backend, rx, false).await?;
+
+    let ack = next_event(&mut peer).await?;
+    assert_eq!(ack["results"][0]["status"], "failed");
+    assert_eq!(ack["results"][1]["status"], "succeeded");
+    assert_eq!(ack["results"][2]["status"], "failed");
+
+    // When explicitly paused, even text1 replies are blocked.
+    let mut backend = Backend::open(&opts).await?;
+    let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    session.freshness.record_delivery(0);
+    session.submit_text("/planner pause").await?;
+    let (tx, rx) = mpsc::channel(2);
+    let mut receive = Box::pin(session.receive(events, tx));
+    incoming(&peer, json!({"type":"session.created"})).await?;
+    incoming(
+        &peer,
+        json!({"type":"computer.commands","updates":[
+            {"op":"ready","command_id":"paused_reply","command":{"type":"computer.ink","tool":"text1","text":"Paused reply","points":[[64,32]]}}
+        ]}),
+    )
+    .await?;
+    assert!(futures_util::poll!(&mut receive).is_pending());
+    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+    receive.await?;
+    session.commands(&mut backend, rx, false).await?;
+    let ack = next_event(&mut peer).await?;
+    assert_eq!(ack["results"][0]["status"], "failed");
+    Ok(())
+}
+
 /// Ages depend on scheduling, so exact comparisons leave them out.
 fn ageless(value: &Value) -> Value {
     let mut value = value.clone();

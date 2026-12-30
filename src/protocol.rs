@@ -413,11 +413,21 @@ impl Screen {
             );
             if directed {
                 let continuous = opts.planner_config().mode == PlannerMode::Continuous;
-                context.push_str(" You are the real-time operator for a parent planner. \
-                    Wait for a typed '[Planner] Directive:' before acting. Each directive replaces the previous one. \
-                    Work only within that objective. Choose individual actions using the current screen. \
-                    A '[Planner] Message:' can clarify, answer or ask a question without changing the objective. \
-                    On '[Planner] Hold', stop and release all inputs. Audio can carry new instructions.");
+                let voice_standby = !opts.planner_text_only();
+                if voice_standby {
+                    context.push_str(" You are the real-time operator for a parent planner. \
+                        When a '[Planner] Directive:' is active, follow that directive and each new directive replaces the previous one. \
+                        Choose individual actions using the current screen. \
+                        A '[Planner] Message:' can clarify, answer or ask a question without changing the objective. \
+                        On '[Planner] Hold', stop and release all inputs. \
+                        When no '[Planner] Directive:' is active, you may act directly on spoken user instructions over audio.");
+                } else {
+                    context.push_str(" You are the real-time operator for a parent planner. \
+                        Wait for a typed '[Planner] Directive:' before acting. Each directive replaces the previous one. \
+                        Work only within that objective. Choose individual actions using the current screen. \
+                        A '[Planner] Message:' can clarify, answer or ask a question without changing the objective. \
+                        On '[Planner] Hold', stop and release all inputs. Audio cannot assign a new task.");
+                }
                 if continuous {
                     context.push_str(" The parent manages strategy and may give you several short-term orders at once. \
                         The directive sets your role and limits. The queue tells you what to do now. \
@@ -472,6 +482,8 @@ impl Screen {
                 let text_only = opts.ios_text_only();
                 if directed && text_only {
                     context.push_str(" The only drawing tool is text1. Use it for [To Planner] reports, which go to the parent. Any position works. Do not use pens or the eraser.");
+                } else if directed && !opts.planner_text_only() {
+                    context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible replies to the user or [To Planner] reports (delivered to the parent without drawing on screen).");
                 } else if directed {
                     context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for [To Planner] reports (delivered to the parent without drawing on screen).");
                 } else if text_only {
@@ -1871,6 +1883,29 @@ mod tests {
             implicit.apply_config(&config);
             assert!(!implicit.planner_enabled());
         }
+
+        // Strict text-only planner mode requires a typed directive and disallows spoken tasks.
+        assert!(context.contains("Wait for a typed '[Planner] Directive:' before acting."));
+        assert!(context.contains("Audio cannot assign a new task."));
+
+        // When audio settings are enabled in planner mode, idle voice pass-through removes the
+        // contradictory typed-directive-before-acting restriction so spoken requests work directly.
+        let mut voice_opts = continuous.clone();
+        voice_opts
+            .loaded_config
+            .planner
+            .as_mut()
+            .unwrap()
+            .use_audio_settings = true;
+        let voice_offer = crate::sandbox::SCREEN.session(&voice_opts);
+        let voice_context = voice_offer["context"].as_str().unwrap();
+        assert!(!voice_context.contains("Wait for a typed '[Planner] Directive:' before acting."));
+        assert!(!voice_context.contains("Audio cannot assign a new task."));
+        assert!(voice_context.contains(
+            "When no '[Planner] Directive:' is active, you may act directly on spoken user instructions over audio."
+        ));
+        assert!(voice_context.contains("[Planner] Directive:"));
+        assert!(voice_context.contains("[Planner] Hold"));
     }
 
     #[cfg(target_os = "linux")]

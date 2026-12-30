@@ -2000,8 +2000,15 @@ impl Session<'_> {
                         }
                         // `stop` finishes a request, `hangup` ends the session.
                         let finished = kind == "computer.stop";
-                        stop |= kind == "computer.hangup"
-                            || finished && !self.opts.accepts_follow_ups();
+                        let voice_standby =
+                            self.planner.as_ref().is_some_and(|p| p.in_voice_standby());
+                        let accepts_follow_ups = self.opts.accepts_follow_ups()
+                            || (voice_standby
+                                && (self.opts.mic()
+                                    || self.opts.bar
+                                    || self.opts.interactive
+                                    || self.opts.ui));
+                        stop |= kind == "computer.hangup" || finished && !accepts_follow_ups;
                         if finished && !stop {
                             // Ending a session releases anything still held.
                             backend.release_inputs().await?;
@@ -2064,8 +2071,15 @@ impl Session<'_> {
                         };
                         let drawing = ink::is_drawing(kind);
                         let is_wait = matches!(kind, "computer.wait" | "computer.sleep");
+                        let allow_reply_while_held = reply
+                            && !superseded
+                            && !self.planner.as_ref().is_some_and(|p| p.is_paused());
                         let began = Instant::now();
-                        let result = if (held || superseded) && !always_allowed && !is_wait {
+                        let result = if (held || superseded)
+                            && !always_allowed
+                            && !is_wait
+                            && !allow_reply_while_held
+                        {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if batch_failed && !drawing && !always_allowed {
                             Err(anyhow!("Skipped after failed command in batch"))

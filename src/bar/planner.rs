@@ -179,7 +179,7 @@ impl BarApp {
                 &mut planner.use_audio_settings,
                 "Use normal microphone, system audio and wake settings in planner mode",
             )
-            .on_hover_text("Leave off to start with text only. You can still opt in before connecting. Audio goes to Skydive only.")
+            .on_hover_text("Leave off to start with text only. When enabled, spoken requests run directly while Planner is idle; typed goals hand control to Planner.")
             .changed();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Provider").size(12.0).color(p.muted));

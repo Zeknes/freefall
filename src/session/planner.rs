@@ -210,6 +210,14 @@ impl State {
         let directive = self.task.as_ref()?.directive.as_ref()?;
         directive.accepted.then_some(&directive.event_id)
     }
+
+    fn voice_standby(&self) -> bool {
+        self.config.use_audio_settings
+            && !self.paused
+            && !self.checking_safety
+            && !self.confirming
+            && self.task.is_none()
+    }
 }
 
 pub(super) struct Planner {
@@ -287,6 +295,9 @@ impl Planner {
             return "Paused. Type /planner resume to continue.".into();
         }
         let Some(task) = &state.task else {
+            if state.config.use_audio_settings {
+                return "Ready for voice or a typed goal.".into();
+            }
             return "Waiting for a typed goal.".into();
         };
         if let Some(question) = &task.waiting_for_user {
@@ -397,7 +408,19 @@ impl Planner {
     }
 
     pub(super) fn permits(&self, id: Option<&str>) -> bool {
-        id.is_some() && self.state.lock().unwrap().active_directive() == id
+        let state = self.state.lock().unwrap();
+        match id {
+            Some(id) => state.active_directive() == Some(id),
+            None => state.voice_standby(),
+        }
+    }
+
+    pub(super) fn in_voice_standby(&self) -> bool {
+        self.state.lock().unwrap().voice_standby()
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.state.lock().unwrap().paused
     }
 
     pub(super) fn safety_started(&self) {
@@ -506,7 +529,10 @@ impl Planner {
         reply: Option<&str>,
     ) -> bool {
         let mut state = self.state.lock().unwrap();
-        if matches!(kind, "computer.stop" | "computer.hangup") {
+        if kind == "computer.hangup"
+            || (kind == "computer.stop"
+                && !(state.config.use_audio_settings && state.task.is_none()))
+        {
             state.paused = true;
             state.goal_generation = state.goal_generation.wrapping_add(1);
             self.changed.notify_one();
