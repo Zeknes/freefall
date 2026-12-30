@@ -182,7 +182,7 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
 - **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` to install or update the click-through ink overlay; the extension also keeps the floating Wayland control bar (`freefall-bar`) above other windows and pinned across workspaces. If GNOME Shell has not discovered it yet, log out and back in, then run `gnome-extensions enable freefall-overlay@freefall.local`. Without the extension, Freefall still runs cleanly with capture, voice, and input.
 - **KDE Plasma & GNOME portals:** Portal sessions save a single-use `restore_token` under `$XDG_STATE_HOME/freefall/` (mode `0600`) so subsequent connections skip repeating the share dialog. Input prefers `libei` (EIS) and falls back to RemoteDesktop D-Bus when EIS cannot provide the granted devices. Freefall strictly respects granted permissions (a view-only session still shows ink, and denied input never falls back to `ydotool`, `wtype`, or shortcuts). Override with `--portal-input dbus` or `--portal-input eis` (or `portal_input` in `config.toml` / **Settings → General → Portal input**).
 - **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux, while `Ctrl` remains the application shortcut modifier.
-- **Android (on-device app):** Published to the self-hosted F-Droid repo at `https://colonelpanic8.github.io/freefall/fdroid/repo` and attached to GitHub Releases as `freefall.apk`. Build and verify locally with `just android-check` or install via `just android-install`. Sign in with ChatGPT device-code login, authorize Shizuku (or local Portal), and grant "Display over other apps" for the click-through ink overlay and draggable HUD pill.
+- **Android (on-device app):** Published to the self-hosted F-Droid repo at `https://colonelpanic8.github.io/freefall/fdroid/repo` and attached to GitHub Releases as `freefall.apk`. Build and verify locally with `just android-check` or install via `just android-install`. Sign in with ChatGPT device-code login, authorize Shizuku (with optional local Portal fallback), and grant "Display over other apps" for the click-through ink overlay and draggable HUD pill.
 - **Android (PC via ADB):** Verified on an Android 16 emulator (Settings search, scrolling, drag gestures); physical devices over ADB remain untested. Set `ANDROID_SERIAL` from `adb devices`:
   ```sh
   ANDROID_SERIAL=emulator-5554 freefall --mode android --interactive --timeout 60
@@ -226,7 +226,8 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
-- Opens as a compact transparent capsule pill with the `ff.` mark, an icon-only play/stop button, and an always-visible **Mic** toggle (on by default outside planner mode, with live level bars while listening and click-to-mute). Clicking the chevron expands switch toggles, **Test overlay**, **Log**, and **Settings**.
+- Opens as a compact transparent capsule pill with the `ff.` mark, an icon-only play/stop button, and an always-visible **Mic** toggle (on by default outside planner mode, with live level bars while listening and click-to-mute). Clicking the chevron expands switch toggles, **Test overlay**, **Log**, and **Settings**. Turn on **Details** in the log to also see each command, whether it worked and how long it took, plus connection events. It shows how much text was typed, never the text. Set `log_details = true` in `config.toml` to keep it on.
+- **−** minimizes the bar to the system tray, where wake-word listening and any running session continue. The tray icon has a blue outline while listening for the wake word, and turns solid orange while connecting and solid green during a session. Click the tray icon to bring it back; it also returns when an action needs your approval. **−** appears only while a tray is available and, on Wayland, only on Hyprland, because other compositors offer no way to hide a window. **×** always quits.
 - **Settings** manages your account (**Settings → Account**) and configures theme, reasoning effort, FPS, timeout, session defaults, context, audio devices, wake-word options, and `@ff` local actions — applying live and auto-saving to `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%\freefall\config.toml` on Windows).
 - On Windows, **Settings → General → Action speed** sets the pace for the next connection. **Fast** (default) keeps direct pointer moves and the existing drag timing. **Balanced** and **Deliberate** glide the pointer from its current position, space out repeated clicks and type in smaller groups. Set `windows_action_speed` to `"fast"`, `"balanced"` or `"deliberate"` in `config.toml`. Capture FPS and model reasoning effort are independent.
 - **In-bar Sign-in:** If no account is signed in yet, the bar offers a **Sign in** button directly (browser PKCE OAuth with automatic device-code fallback) without needing a terminal or the `codex` CLI.
@@ -234,6 +235,7 @@ freefall.exe --mode windows --bar
 - **Hyprland:** On Hyprland Wayland sessions, the bar uses `hyprctl` to float, pin itself across workspaces on the current monitor, clear compositor borders/shadows/blur around its transparent corners, and start near the top center below reserved panels (while preserving drags and resizing cleanly). Your Hyprland config stays unchanged; if `hyprctl` is unavailable, add a rule for class `freefall-bar` (`float`, `pin`, `decorate = false`, `no_shadow`, `no_blur`).
 - **System audio** (Linux and Windows, off by default) shares playback from the default output; stop the session before changing it.
 - On Windows, rest the pointer on a stroke, shape or reply card, then click **×** to dismiss it locally. Where drawings overlap, the topmost one is selected. Only the **×** receives clicks. Use **Clear overlay** for older ink that has been flattened into the background.
+- When a safety check blocks an action, the "Blocked" notice stays until you dismiss it or Skydive reports a new status. Click **×** beside it in the bar, or on the notice itself on Wayland compositors with layer-shell. Either one clears both and keeps your drawings.
 - **Wake** toggles offline hands-free voice triggering (`“hey freefall”` / `“stop freefall”`).
 - Press `Esc` twice while the bar is focused to immediately stop the session, release any held input, and clear the overlay.
 - On Windows, **Settings → General → Global shortcuts** lets you show and focus the bar or stop a session while another app has focus. Both default to **Off**. Stop never starts a session or brings the bar forward.
@@ -320,11 +322,26 @@ Windows releases statically link the MSVC runtime (`+crt-static`), so no separat
 - **WinGet manifests (`freefall-*-winget.zip`):** Ready-to-validate multi-file WinGet manifests (`colonelpanic8.Freefall`).
 - **Portable `.zip` (`freefall-*-windows-x86_64.zip`):** Extract and double-click `freefall.exe` (keep `freefall-rtc.exe` in the same folder), or run `.\freefall.exe --mode windows --bar` from PowerShell.
 
+### Cargo (`crates.io`)
+
+- **Prebuilt binaries via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (recommended for Cargo users on Linux & Windows `x86_64`):**
+  ```sh
+  cargo binstall freefall
+  ```
+- **From source via `cargo install`:** Requires the native build dependencies listed in **Build from source** below (on Windows, set `CMAKE_POLICY_VERSION_MINIMUM=3.5` and pass `--no-default-features` to skip the Linux-only `freefall-wayland` helper):
+  ```sh
+  cargo install freefall --locked
+  ```
+
 ### Android
 
 - **F-Droid / Obtainium:** [Add Freefall to F-Droid](https://colonelpanic8.github.io/freefall/#fdroid) or enter the self-hosted repository address `https://colonelpanic8.github.io/freefall/fdroid/repo`.
 - **Direct APK:** Download `freefall.apk` from the [latest GitHub Release](https://github.com/colonelpanic8/freefall/releases/latest).
-- Sign in with ChatGPT device-code login, grant **Shizuku** (or configure local Portal), and allow **Display over other apps**.
+- Sign in with ChatGPT device-code login, grant **Shizuku** (optionally add local Portal as a fallback), and allow **Display over other apps**.
+
+For full-screen apps, choose **Settings → Skydive overlay → Floating controls → Minimal**. A translucent sharing indicator stays small during actions and replies. Drag it to either edge, tap it to read the latest reply or select **End**, or hold it to change the controls. Freefall remembers the position separately for portrait and landscape. **Show Skydive's taps** and **Show drawings** work independently. Stream warnings and stop notices remain visible.
+
+**Turn ended** means Skydive finished its current turn. Sharing stays active and you can speak or type a follow-up in the same session. **Interrupt** starts a fresh conversation. If the session closes, Freefall shows the reason when available. It never sends a follow-up on your behalf.
 
 **Settings → Custom instructions** saves workflows, preferences or a reply language and sends them to Skydive at the start of every session: screen sharing, virtual display and voice assistant. Edits apply from the next session. The text is stored unencrypted in app settings and included in Android backups, so keep passwords out of it.
 
@@ -340,16 +357,16 @@ Open **Settings → Voice assistant** in Freefall. Check your ChatGPT sign-in, m
 - **Home** on the virtual display opens a searchable Apps grid. Skydive can see the app names and icons displayed there. Some apps require authentication or block secondary displays.
 - **Allow use while locked** starts off on a new install or when upgrading from a version without this setting. Anyone who can invoke Freefall can use your apps and hear replies without unlocking. Android may light the lock screen on phones where both displays share a power group. Freefall leaves physical panel power under Android's control.
 - **Share notification summaries** is a separate opt-in. With notification access, it includes up to ten recent notifications in the starting prompt for a virtual session. Opening the notification list also shows its contents to Skydive. Actions that require authentication are unavailable while locked.
-- **Interrupt** cuts off speech and pending actions. It opens a new Skydive conversation on the same display, preserving mute. A command already sent to Android can finish. Wait until **Listening** appears to speak again. **End** closes the session.
+- **Interrupt** cuts off speech and pending actions. It opens a new Skydive conversation on the same display, preserving mute. A command already sent to Android can finish. When **New conversation** appears, unmute if needed and repeat any instructions you still want Skydive to follow. **End** closes the session.
 - A rising chime plays when the assistant starts listening and a falling chime when the session ends.
 - Android must deliver the gesture. After a reboot, unlock the phone once and restart Shizuku if needed. A battery exemption may help network recovery from sleep. Startup stops after 20 seconds if the required services or network remain unavailable.
 
-The [release workflow](.github/workflows/release.yml) publishes automatically whenever a push to `main` bumps the version in `Cargo.toml`, uploading all packages, `freefall.apk`, and `SHA256SUMS`.
+The [release workflow](.github/workflows/release.yml) publishes automatically whenever a push to `main` bumps the version in `Cargo.toml`, uploading all packages, `freefall.apk`, and `SHA256SUMS`, and publishing the crate to [crates.io](https://crates.io/crates/freefall).
 
 <details>
 <summary><strong>Build from source (Linux & Windows)</strong></summary>
 
-Freefall builds with stable Rust (1.85+ for edition 2024), `curl`, `tar`, `patch`, and native headers for OpenH264 and Opus. Ink and sandbox rendering are pure Rust (`tiny-skia` + `cosmic-text`) and do **not** require Cairo or Pango.
+Freefall builds with current stable Rust (1.89+, edition 2024), `curl`, `tar`, `patch`, and native headers for OpenH264 and Opus. Ink and sandbox rendering are pure Rust (`tiny-skia` + `cosmic-text`) and do **not** require Cairo or Pango.
 
 #### Linux
 

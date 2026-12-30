@@ -497,7 +497,12 @@ impl ActivityWatchdog {
     }
 
     pub fn on_command(&mut self, kind: &str, succeeded: bool, now: Instant) {
-        if !self.active || matches!(kind, "computer.wait" | "computer.sleep") {
+        if !self.active
+            || matches!(
+                kind,
+                "computer.wait" | "computer.sleep" | "computer.stop" | "computer.hangup"
+            )
+        {
             return;
         }
         self.activated_at.get_or_insert(now);

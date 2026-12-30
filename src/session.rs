@@ -63,6 +63,7 @@ pub enum ConnectionState {
 const CAPTURE_RETRY_BASE: Duration = Duration::from_millis(150);
 const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(1);
 const CAPTURE_OUTAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SCTP_EVENT_BYTES: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmRequest {
@@ -308,6 +309,8 @@ pub enum ControlCommand {
     /// Locally hide or show overlay ink without erasing drawings.
     SetOverlayVisible(bool),
     ClearOverlay,
+    /// Clear a safety notice without erasing drawings.
+    DismissStatus,
     /// Mute or unmute a session that started with the microphone.
     Mic(bool),
     Disconnect,
@@ -365,6 +368,8 @@ pub enum SessionEvent {
     PlannerActivity(Box<PlannerActivity>),
     PlannerReview(ReviewChange),
     Log(String),
+    /// Command and protocol activity, shown only when log details are on.
+    Debug(String),
     ActionsPaused(bool),
     /// Desktop actions are waiting for the person at the computer.
     LocalInput(bool),
@@ -651,6 +656,25 @@ pub fn stats(trace: &Trace, event: &Value) {
         event["rx_peak"],
         event["rx_samples"]
     );
+}
+
+/// Describes a command for the log without revealing what it types or writes.
+fn command_summary(cmd: &Value) -> String {
+    let kind = cmd["type"].as_str().unwrap_or("unknown command");
+    let mut summary = marker_text(kind.strip_prefix("computer.").unwrap_or(kind)).to_string();
+    if let Some(text) = cmd["text"].as_str().or_else(|| cmd["character"].as_str()) {
+        summary.push_str(&format!(" ({} characters)", text.chars().count()));
+    }
+    if let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) {
+        summary.push_str(&format!(" at {x:.0}, {y:.0}"));
+    }
+    for field in ["button", "key", "name"] {
+        // A single character can be part of a password.
+        if let Some(value) = cmd[field].as_str().filter(|v| v.chars().count() > 1) {
+            summary.push_str(&format!(" {}", marker_text(value)));
+        }
+    }
+    summary
 }
 
 pub fn log(trace: &Trace, message: &str) {
@@ -1086,6 +1110,13 @@ impl Session<'_> {
         clear_speech(self.opts.transport());
     }
 
+    fn debug(&self, message: impl std::fmt::Display) {
+        self.notify(SessionEvent::Debug(format!(
+            "[{:.2}s] {message}",
+            self.start.elapsed().as_secs_f64()
+        )));
+    }
+
     fn disconnected(&self, reason: impl std::fmt::Display) {
         if self.opts.transport() == Transport::Rust
             && !self.disconnected.swap(true, Ordering::AcqRel)
@@ -1103,6 +1134,13 @@ impl Session<'_> {
     }
 
     async fn event(&self, event: Value) -> Result<()> {
+        let encoded_len = serde_json::to_vec(&event)
+            .context("Failed to serialize Skydive event")?
+            .len();
+        ensure!(
+            encoded_len <= MAX_SCTP_EVENT_BYTES,
+            "Skydive event exceeded the 64 KiB data-channel limit ({encoded_len} bytes)"
+        );
         let permit = self.outgoing.reserve().await.context("Peer closed")?;
         self.send_event(permit, event);
         Ok(())
@@ -1499,6 +1537,9 @@ impl Session<'_> {
                         marker_text(kind),
                         marker_text(&raw.chars().take(500).collect::<String>())
                     );
+                    if kind != "computer.commands" {
+                        self.debug(format_args!("Received {}", marker_text(kind)));
+                    }
                     let command = match kind {
                         "error" if !*self.ready.borrow() => {
                             bail!("{}", protocol::startup_error(&event["error"]));
@@ -1909,6 +1950,7 @@ impl Session<'_> {
                 } => {
                     let mut results = Vec::new();
                     let mut stop = false;
+                    let mut batch_failed = false;
                     let updates = event["updates"]
                         .as_array()
                         .context("Missing command updates")?;
@@ -1956,7 +1998,18 @@ impl Session<'_> {
                         if working {
                             self.set_working(true);
                         }
-                        stop |= matches!(kind, "computer.stop" | "computer.hangup");
+                        // `stop` finishes a request, `hangup` ends the session.
+                        let finished = kind == "computer.stop";
+                        stop |= kind == "computer.hangup"
+                            || finished && !self.opts.accepts_follow_ups();
+                        if finished && !stop {
+                            // Ending a session releases anything still held.
+                            backend.release_inputs().await?;
+                            // A finished turn leaves the session open waiting for the next
+                            // request; deactivate the watchdog so standby is never mistaken
+                            // for a stall or triggers anchors/rollover for the completed task.
+                            self.watchdog.lock().unwrap().deactivate();
+                        }
                         let reply = ink::is_reply(cmd);
                         let planner_reply =
                             self.planner.is_some() && planner_reply_text(cmd).is_some();
@@ -2009,11 +2062,13 @@ impl Session<'_> {
                             polling_since = None;
                             Duration::ZERO
                         };
-                        let result = if (held || superseded)
-                            && !always_allowed
-                            && !matches!(kind, "computer.wait" | "computer.sleep")
-                        {
+                        let drawing = ink::is_drawing(kind);
+                        let is_wait = matches!(kind, "computer.wait" | "computer.sleep");
+                        let began = Instant::now();
+                        let result = if (held || superseded) && !always_allowed && !is_wait {
                             Err(anyhow!("Waiting for an accepted planner directive"))
+                        } else if batch_failed && !drawing && !always_allowed {
+                            Err(anyhow!("Skipped after failed command in batch"))
                         } else if kind == "computer.confirm" {
                             let title = confirm_title(cmd);
                             let already_approved =
@@ -2056,9 +2111,7 @@ impl Session<'_> {
                         } else if authorized.is_ok() || always_allowed {
                             if planner_reply {
                                 Ok(false)
-                            } else if self.takeover.is_some()
-                                && matches!(kind, "computer.wait" | "computer.sleep")
-                            {
+                            } else if self.takeover.is_some() && is_wait {
                                 tokio::select! {
                                     _ = self.local_input() => {
                                         backend.release_inputs().await?;
@@ -2069,9 +2122,14 @@ impl Session<'_> {
                             } else {
                                 let received = approved.map_or(received, |at| at.max(received));
                                 let permit = Permit::new(self.takeover.as_ref(), received);
-                                backend
+                                let result = backend
                                     .execute_with_permit(cmd, permit, already_waited)
-                                    .await
+                                    .await;
+                                batch_failed |= !drawing
+                                    && !always_allowed
+                                    && action.is_none()
+                                    && result.as_ref().is_err_and(|e| !e.is::<LocalInput>());
+                                result
                             }
                         } else {
                             authorized.map(|_| false)
@@ -2083,6 +2141,18 @@ impl Session<'_> {
                             self.set_working(false);
                         }
                         results.push(protocol::result(id, self.start, result.is_ok()));
+                        if !is_wait || result.is_err() {
+                            self.debug(format_args!(
+                                "{} {} in {} ms",
+                                command_summary(cmd),
+                                if result.is_ok() {
+                                    "succeeded"
+                                } else {
+                                    "failed"
+                                },
+                                began.elapsed().as_millis()
+                            ));
+                        }
                         let reply_text = if reply {
                             // Keep X11 placement instructions out of the planner, bar, logs, and speech.
                             #[cfg(target_os = "linux")]
@@ -2356,7 +2426,24 @@ impl Session<'_> {
         screen: Screen,
     ) -> Result<()> {
         let mut ready = self.ready.subscribe();
-        while let Some(command) = commands.recv().await {
+        loop {
+            let status_closed = async {
+                match &renderer {
+                    Some(renderer) => renderer.status_closed().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let command = tokio::select! {
+                command = commands.recv() => command,
+                () = status_closed => {
+                    self.notify(SessionEvent::Status {
+                        text: String::new(),
+                        tone: Tone::Info,
+                    });
+                    continue;
+                }
+            };
+            let Some(command) = command else { break };
             self.touch();
             match command {
                 ControlCommand::BarInput => {}
@@ -2409,6 +2496,18 @@ impl Session<'_> {
                         let _ = renderer.status("", Tone::Info).await;
                     }
                     self.notify(SessionEvent::Cleared);
+                }
+                ControlCommand::DismissStatus => {
+                    // X11 shows safety notices separately from other statuses.
+                    if let Some(renderer) = &renderer
+                        && let Err(e) = renderer
+                            .display_status("", StatusKind::SafetyFinished)
+                            .await
+                    {
+                        self.notify(SessionEvent::Log(format!(
+                            "Dismissing notice failed: {e:#}"
+                        )));
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 ControlCommand::Typewriter(enabled) => {
@@ -2822,6 +2921,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_keeps_sessions_open_only_when_the_user_can_follow_up() -> Result<()> {
+        for (args, first, stays_open) in [
+            (&["--mic"][..], "computer.stop", true),
+            (&["--bar", "--no-mic"], "computer.stop", true),
+            (&["--interactive", "--no-mic"], "computer.stop", true),
+            (&["--ui", "--no-mic"], "computer.stop", true),
+            (&["--prompt", "x", "--mic"], "computer.stop", true),
+            (&["--prompt", "x"], "computer.stop", false),
+            (&["--prompt", "x", "--no-mic"], "computer.stop", false),
+            (&["--interactive", "--planner"], "computer.stop", false),
+            (&["--mic"], "computer.hangup", false),
+            (&["--bar", "--no-mic"], "computer.hangup", false),
+        ] {
+            let opts = Options::parse_from([&["freefall"], args].concat());
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            backend.use_desktop_input_for_tests();
+            backend
+                .execute(&json!({"type":"computer.hold","character":"w"}))
+                .await?;
+            assert!(backend.has_holds());
+            let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+            session.freshness.record_delivery(0);
+            let (tx, rx) = mpsc::channel(2);
+            for (seq, kind) in [(1, first), (2, "computer.wait")] {
+                tx.send(Command::RemoteBatch {
+                    received: Instant::now(),
+                    actions: ActionState::default(),
+                    directive: None,
+                    seq,
+                    ingress: Some(0),
+                    event: json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":kind,"command":{"type":kind,"ms":1}}
+                    ]}),
+                })
+                .await?;
+            }
+            drop(tx);
+            session.commands(&mut backend, rx, false).await?;
+            let mut acknowledged = Vec::new();
+            while let Ok(packet) = peer.outgoing.try_recv() {
+                if let Packet::Json(msg) = packet
+                    && msg["event"]["type"] == "computer.command.results"
+                {
+                    let result = &msg["event"]["results"][0];
+                    assert_eq!(result["status"], "succeeded", "{args:?}");
+                    acknowledged.push(result["command_id"].as_str().unwrap().to_owned());
+                }
+            }
+            let mut expected = vec![first];
+            if stays_open {
+                expected.push("computer.wait");
+                assert!(!backend.has_holds(), "{args:?} left input held");
+            }
+            assert_eq!(acknowledged, expected, "{args:?} after {first}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn terminal_toggles_overlay_locally_with_or_without_a_renderer() -> Result<()> {
         use crate::renderer::Request;
         let opts = Options::parse_from(["freefall", "--interactive"]);
@@ -2935,7 +3094,6 @@ mod tests {
                     "[DISCONNECTED] Session closed (idle_timeout)",
                     "[DISCONNECTED] Session closed",
                     "[DISCONNECTED] Session closed (server_error)",
-                    "[DISCONNECTED] Remote hangup",
                     "[DISCONNECTED] Remote hangup",
                     "[DISCONNECTED] Remote hangup",
                 ],
@@ -3077,6 +3235,40 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_notice_reaches_the_overlay_and_the_bar() -> Result<()> {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::open(None)?;
+        let backend = Backend::open(&opts).await?;
+        let (session, _, _peer) = pair(&opts, &trace, &backend.capture);
+        let (observer, mut events) = mpsc::unbounded_channel();
+        let session = session.with_observer(observer);
+        let (renderer, mut requests) = Renderer::channel();
+        let (tx, rx) = mpsc::channel(2);
+        let mut control =
+            std::pin::pin!(session.control(rx, Some(renderer.clone()), backend.screen));
+
+        tx.send(ControlCommand::DismissStatus).await?;
+        assert!(futures_util::poll!(&mut control).is_pending());
+        let Request::Status(text, StatusKind::SafetyFinished, reply) = requests.try_recv()? else {
+            panic!("expected a cleared notice");
+        };
+        assert!(text.is_empty());
+        reply.send(Ok(())).unwrap();
+        assert!(futures_util::poll!(&mut control).is_pending());
+        assert!(events.try_recv().is_err());
+
+        renderer.close_status_for_tests();
+        assert!(futures_util::poll!(&mut control).is_pending());
+        assert!(matches!(
+            events.try_recv()?,
+            SessionEvent::Status { text, tone: Tone::Info } if text.is_empty()
+        ));
+        drop(tx);
+        control.await
     }
 
     async fn queued_clear(opts: &Options, trace: &Trace, backend: &mut Backend) -> Result<()> {
@@ -5721,7 +5913,7 @@ exec "$CAT" tile.jpg
 
     #[tokio::test]
     async fn ios_text_view_reports_command_results_and_forwards_replies() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--mode", "ios", "--ios-view", "text"]);
+        let opts = crate::backend::mock_ios_options(&["--ios-view", "text"]).await;
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
@@ -6057,6 +6249,139 @@ exec "$CAT" tile.jpg
         let results = next_command_results(&mut peer).await?;
         assert_eq!(results[0]["command_id"], "strict_c1");
         assert_eq!(results[0]["status"], "failed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_keeping_session_open_deactivates_watchdog_until_next_request() -> Result<()> {
+        let mut opts = Options::parse_from(["freefall", "--bar", "--prompt", "Finish step one"]);
+        opts.apply_config(&crate::config::ConfigFile {
+            long_context: crate::config::LongContextConfig {
+                anchor_every_actions: 1,
+                min_anchor_gap_seconds: 0,
+                rollover_after_actions: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(opts.accepts_follow_ups());
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+        session.freshness.record_delivery(0);
+        assert!(session.watchdog.lock().unwrap().is_active());
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Command::RemoteBatch {
+            received: Instant::now(),
+            actions: ActionState::default(),
+            seq: 1,
+            ingress: Some(0),
+            directive: None,
+            event: json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"m1","command":{"type":"computer.move","x":10,"y":10}},
+                {"op":"ready","command_id":"s1","command":{"type":"computer.stop"}}
+            ]}),
+        })
+        .await?;
+        drop(tx);
+
+        session.commands(&mut backend, rx, false).await?;
+        let results = next_command_results(&mut peer).await?;
+        assert_eq!(results[0]["status"], "succeeded");
+        assert_eq!(results[1]["status"], "succeeded");
+
+        // Watchdog must be deactivated after `computer.stop` keeps the session open,
+        // so standby cannot emit a stale [Task Anchor] or trigger automatic rollover.
+        assert!(!session.watchdog.lock().unwrap().is_active());
+        assert!(session.try_perform_rollover(&mut backend).await?.is_none());
+        session.try_send_anchor(&backend).await?;
+        assert!(peer.outgoing.try_recv().is_err());
+
+        // Sending a follow-up re-activates the watchdog cleanly for the next turn.
+        session.handle_user_input("Now do step two").await?;
+        assert!(session.watchdog.lock().unwrap().is_active());
+        let Packet::Json(sent) = peer.outgoing.try_recv()? else {
+            panic!("expected follow-up text event");
+        };
+        assert_eq!(sent["event"]["type"], "input.text.append");
+        assert_eq!(sent["event"]["text"], "Now do step two");
+        Ok(())
+    }
+
+    #[test]
+    fn command_summaries_never_reveal_typed_text() {
+        for (cmd, expected) in [
+            (
+                json!({"type":"computer.click","x":10,"y":20.4,"button":"left"}),
+                "click at 10, 20 left",
+            ),
+            (
+                json!({"type":"computer.text","text":"hunter2"}),
+                "text (7 characters)",
+            ),
+            (
+                json!({"type":"computer.press","character":"h"}),
+                "press (1 characters)",
+            ),
+            (json!({"type":"computer.press","key":"h"}), "press"),
+            (
+                json!({"type":"computer.press","key":"enter"}),
+                "press enter",
+            ),
+        ] {
+            assert_eq!(command_summary(&cmd), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_input_skips_the_rest_of_its_batch_only() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "android"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        session.freshness.record_delivery(0);
+
+        let (tx, rx) = mpsc::channel(4);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        for updates in [
+            json!([
+                {"op": "ready", "command_id": "bad_text", "command": {"type": "computer.text", "text": "café"}},
+                {"op": "ready", "command_id": "skipped", "command": {"type": "computer.move", "x": 100, "y": 100}}
+            ]),
+            json!([
+                {"op": "ready", "command_id": "next", "command": {"type": "computer.move", "x": 120, "y": 120}}
+            ]),
+        ] {
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": updates}),
+            )
+            .await?;
+        }
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+
+        session.receive(events, tx).await?;
+        session.commands(&mut backend, rx, false).await?;
+
+        let mut statuses = Vec::new();
+        while let Ok(Packet::Json(ack)) = peer.outgoing.try_recv() {
+            for result in ack["event"]["results"].as_array().unwrap() {
+                statuses.push((
+                    result["command_id"].as_str().unwrap().to_owned(),
+                    result["status"].as_str().unwrap().to_owned(),
+                ));
+            }
+        }
+        assert_eq!(
+            statuses,
+            [
+                ("bad_text", "failed"),
+                ("skipped", "failed"),
+                ("next", "succeeded")
+            ]
+            .map(|(id, status)| (id.to_owned(), status.to_owned()))
+        );
         Ok(())
     }
 }

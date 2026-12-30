@@ -439,20 +439,19 @@ pub async fn run_controlled(
     let deadline = limit.map(|d| tokio::time::Instant::now() + d);
 
     if opts.mode != Mode::Sandbox {
+        const STARTUP_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+        let capture_deadline = match deadline {
+            Some(dl) => dl.min(tokio::time::Instant::now() + STARTUP_CAPTURE_TIMEOUT),
+            None => tokio::time::Instant::now() + STARTUP_CAPTURE_TIMEOUT,
+        };
         let capture_check = async {
-            match deadline {
-                Some(dl) => {
-                    tokio::time::timeout_at(dl, backend.capture.frame(FrameEncoding::NativeRaw))
-                        .await
-                        .context("Timed out checking screen capture")?
-                        .context("Cannot capture the screen before connecting")
-                }
-                None => backend
-                    .capture
-                    .frame(FrameEncoding::NativeRaw)
-                    .await
-                    .context("Cannot capture the screen before connecting"),
-            }
+            tokio::time::timeout_at(
+                capture_deadline,
+                backend.capture.frame(FrameEncoding::NativeRaw),
+            )
+            .await
+            .context("Timed out checking screen capture")?
+            .context("Cannot capture the screen before connecting")
         };
         let checked = tokio::select! {
             biased;
@@ -543,6 +542,13 @@ pub async fn run_controlled(
                         SessionOutcome::Completed
                     }
                 };
+                ensure!(
+                    *ready.borrow(),
+                    "{}",
+                    ice.lock()
+                        .unwrap()
+                        .format_startup_error("Connection closed before the session started")
+                );
                 Ok::<SessionOutcome, anyhow::Error>(outcome)
             };
             tokio::select! {

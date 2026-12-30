@@ -1,4 +1,8 @@
-//! Shared session and desktop support for freefall.
+//! Internal session, media, and desktop support for the `freefall` binaries.
+//!
+//! This crate is distributed primarily for its executables (`freefall`,
+//! `freefall-rtc`, and `freefall-wayland`). Its library modules are internal
+//! and do not carry SemVer stability guarantees.
 
 #[macro_use]
 pub mod output;
@@ -19,6 +23,7 @@ pub mod frame;
 pub mod gnome_overlay;
 pub mod ice;
 mod ink;
+pub use ink::Tone;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "backend/input_fixture.rs"]
 mod input_fixture;
