@@ -341,7 +341,7 @@ impl Screen {
         let directed = opts.planner_enabled();
         let mut computer = json!({
             "platform": platform::profile(opts.mode),
-            "command_extensions": ["hangup"],
+            "command_extensions": ["confirm", "hangup"],
             "reasoning_effort": opts.reasoning_effort(),
             "timing": {"sleep_mode":"relative","client_monotonic":true,"client_action_freshness":true},
         });
@@ -1757,6 +1757,25 @@ pub fn result(id: &str, start: Instant, succeeded: bool) -> Value {
     item
 }
 
+pub fn confirm_result(id: &str, start: Instant, approved: bool) -> Value {
+    let timestamp = start.elapsed().as_micros() as u64;
+    if approved {
+        json!({
+            "command_id": id,
+            "timestamp": timestamp,
+            "status": "succeeded",
+            "output": {"review": "continued"},
+        })
+    } else {
+        json!({
+            "command_id": id,
+            "timestamp": timestamp,
+            "status": "interrupted",
+            "code": "review_cancelled",
+        })
+    }
+}
+
 pub fn acknowledgment(results: Vec<Value>, modifiers: &[String]) -> Value {
     json!({"event_id":event_id(),"type":"computer.command.results","results":results,"held_modifiers":modifiers})
 }
@@ -1943,7 +1962,10 @@ mod tests {
             session["computer"]["drawing"]["supported"],
             json!(["ink", "annotations.clear"])
         );
-        assert_eq!(session["computer"]["command_extensions"], json!(["hangup"]));
+        assert_eq!(
+            session["computer"]["command_extensions"],
+            json!(["confirm", "hangup"])
+        );
         assert!(session.get("input").is_none());
         let context = session["context"].as_str().unwrap();
         assert!(context.contains("controlling") && context.contains("hotkey spotlight"));
@@ -2119,6 +2141,46 @@ mod tests {
                 "v=0\r\nm=audio 9\r\na=sendrecv\r\nm=video 9\r\na=recvonly\r\na=ice-pwd:private\r\n"
             ),
             json!({"audio":"sendrecv","video":"recvonly"})
+        );
+    }
+
+    #[test]
+    fn confirm_result_matches_skydive_wire_schema() {
+        let start = Instant::now();
+        let mut approved = confirm_result("c_ok", start, true);
+        assert!(
+            approved
+                .as_object_mut()
+                .unwrap()
+                .remove("timestamp")
+                .unwrap()
+                .is_u64()
+        );
+        assert_eq!(
+            approved,
+            json!({
+                "command_id": "c_ok",
+                "status": "succeeded",
+                "output": {"review": "continued"}
+            })
+        );
+
+        let mut cancelled = confirm_result("c_no", start, false);
+        assert!(
+            cancelled
+                .as_object_mut()
+                .unwrap()
+                .remove("timestamp")
+                .unwrap()
+                .is_u64()
+        );
+        assert_eq!(
+            cancelled,
+            json!({
+                "command_id": "c_no",
+                "status": "interrupted",
+                "code": "review_cancelled"
+            })
         );
     }
 

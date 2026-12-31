@@ -1225,7 +1225,8 @@ async fn asked_approval_can_deny_without_retiring_the_goal() -> Result<()> {
         .await?;
         let ack = next_event(&mut peer).await?;
         assert_eq!(ack["type"], "computer.command.results");
-        assert_eq!(ack["results"][0]["status"], "failed");
+        assert_eq!(ack["results"][0]["status"], "interrupted");
+        assert_eq!(ack["results"][0]["code"], "review_cancelled");
         assert_eq!(ack["results"][1]["status"], "succeeded");
         tx.send(ControlCommand::SubmitText("/planner status".into()))
             .await?;
@@ -2246,6 +2247,46 @@ async fn held_planner_allows_text1_replies_but_blocks_desktop_actions_and_paused
     session.commands(&mut backend, rx, false).await?;
     let ack = next_event(&mut peer).await?;
     assert_eq!(ack["results"][0]["status"], "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_confirm_in_planner_mode_passes_while_held_and_after_batch_failure() -> Result<()> {
+    let opts = Options::parse_from(["freefall", "--bar", "--planner"]);
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    session.freshness.record_delivery(0);
+    let planner = session.planner.as_ref().unwrap();
+    // Strict text-only planner mode with no accepted directive yet -> held == true.
+    assert!(!planner.permits(None));
+
+    let (tx, rx) = mpsc::channel(4);
+    let mut receive = Box::pin(session.receive(events, tx));
+    incoming(&peer, json!({"type": "session.created"})).await?;
+    incoming(
+        &peer,
+        json!({"type": "computer.commands", "updates": [
+            {"op": "ready", "command_id": "held_click", "command": {"type": "computer.click", "x": 310, "y": 360}},
+            {"op": "ready", "command_id": "held_confirm", "command": {"type": "computer.confirm", "action": "Proceed"}}
+        ]}),
+    )
+    .await?;
+    assert!(futures_util::poll!(&mut receive).is_pending());
+    peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+    receive.await?;
+    session.commands(&mut backend, rx, true).await?;
+
+    let ack = next_event(&mut peer).await?;
+    assert_eq!(ack["type"], "computer.command.results");
+    assert_eq!(ack["results"][0]["command_id"], "held_click");
+    assert_eq!(ack["results"][0]["status"], "failed");
+    assert_eq!(ack["results"][1]["command_id"], "held_confirm");
+    assert_eq!(ack["results"][1]["status"], "succeeded");
+    assert_eq!(
+        ack["results"][1]["output"],
+        json!({"review": "continued"})
+    );
     Ok(())
 }
 

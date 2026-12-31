@@ -22,7 +22,7 @@ An abbreviated offer for a voice-only question looks like this.
     "type": "skydive",
     "computer": {
       "platform": "macos",
-      "command_extensions": ["hangup"],
+      "command_extensions": ["confirm", "hangup"],
       "drawing": {"supported": ["ink", "annotations.clear"]},
       "reasoning_effort": "low",
       "timing": {
@@ -191,7 +191,7 @@ The command loop waits for a fresh frame before allowing input and exits on repe
 - `computer.hold`, `computer.press`, `computer.text` and `computer.release` handle keyboard actions. The Linux backend maps the `spotlight` hotkey to a launcher and the `cmd` modifier to Super, and the context reserves Ctrl for app shortcuts.
 - On Linux and Windows, `{"type":"computer.hold","character":"w"}` keeps the physical W key down across commands. Release it with `{"type":"computer.release","character":"w"}` or release all held inputs with `{"type":"computer.release"}`. Only modifiers appear in `held_modifiers`.
 - `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting. `computer.stop` means the current request is done. Freefall acknowledges it, releases held inputs and keeps the session open when the user can give another request by microphone, `--bar`, `--interactive` or `--ui`. Planner sessions and `--prompt` runs without `--mic` or one of those interfaces end on either command, even when `config.toml` sets `mic = true`. Later commands in the batch that ended the session fail without running, except drawings, replies and releases.
-- `computer.confirm` requests human confirmation before proceeding and `computer.confirm.cancel` clears an in-flight prompt. In interactive frontends (`--bar`, `--interactive`, and Chrome `--ui`), Freefall shows an Allow / Deny prompt (and overlay warning status when available), returning `status: "succeeded"` only when explicitly approved and `status: "failed"` (`code: "execution_failed"`) on denial, cancellation, or timeout while keeping incoming channel events and video frames flowing. Non-interactive and headless runs fail closed immediately.
+- `computer.confirm` requests human confirmation before proceeding and `computer.confirm.cancel` clears an in-flight prompt. By default Freefall auto-approves confirmations and immediately answers with `{"status": "succeeded", "output": {"review": "continued"}}` (including during Planner / safety-check transitions). With `--ask-approval`, interactive frontends (`--bar`, `--interactive`, and Chrome `--ui`) show an Allow / Deny prompt (and overlay warning status when available), returning `status: "succeeded"` with `output: {"review": "continued"}` when approved and `status: "interrupted"` (`code: "review_cancelled"`) on denial, cancellation, or timeout while keeping incoming channel events and video frames flowing. Non-interactive `--ask-approval` runs reject immediately with `review_cancelled`.
 - `--trace` records the start, negotiated directions, channel events, command results, audio statistics and shutdown. It can contain private text. Keep traces outside the checkout.
 
 ## Local actions

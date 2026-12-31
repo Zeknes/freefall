@@ -419,6 +419,10 @@ impl Planner {
         self.state.lock().unwrap().voice_standby()
     }
 
+    pub(super) fn has_active_task(&self) -> bool {
+        self.state.lock().unwrap().task.is_some()
+    }
+
     pub(super) fn is_paused(&self) -> bool {
         self.state.lock().unwrap().paused
     }
@@ -426,6 +430,14 @@ impl Planner {
     pub(super) fn safety_started(&self) {
         self.state.lock().unwrap().checking_safety = true;
         self.changed.notify_one();
+    }
+
+    pub(super) fn clear_safety_check(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.checking_safety {
+            state.checking_safety = false;
+            self.changed.notify_one();
+        }
     }
 
     pub(crate) fn safety_finished_with_detail(&self, blocked: bool, explanation: Option<&str>) {

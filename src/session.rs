@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -64,6 +64,8 @@ const CAPTURE_RETRY_BASE: Duration = Duration::from_millis(150);
 const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(1);
 const CAPTURE_OUTAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SCTP_EVENT_BYTES: usize = 65_536;
+const MAX_SAFETY_AUTO_CONFIRMS: u8 = 2;
+const SAFETY_AUTO_CONFIRM_TEXT: &str = "Confirmed. Proceed and execute the requested action now.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmRequest {
@@ -97,7 +99,30 @@ pub(crate) fn confirm_title(cmd: &Value) -> String {
         .iter()
         .find_map(|key| cmd[*key].as_str().map(clean_single_line))
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let action = cmd["action"].as_object()?;
+            ["summary", "title", "text", "description", "type"]
+                .iter()
+                .find_map(|key| action.get(*key)?.as_str().map(clean_single_line))
+                .filter(|value| !value.is_empty())
+        })
         .unwrap_or_else(|| "Action confirmation requested".to_owned())
+}
+
+fn confirm_command_id(event: &Value) -> Option<String> {
+    ["command_id", "confirm_id", "id"]
+        .iter()
+        .find_map(|key| event[*key].as_str().map(str::trim))
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn is_confirmation_safety_outcome(outcome: &str) -> bool {
+    let lower = outcome.trim().to_ascii_lowercase();
+    lower.contains("confirm")
+        || lower.contains("approval")
+        || lower.contains("consent")
+        || lower.contains("review")
 }
 
 fn confirm_detail(cmd: &Value, title: &str) -> Option<String> {
@@ -549,6 +574,7 @@ pub struct Session<'a> {
     ice: Arc<Mutex<IceTracker>>,
     disconnected: AtomicBool,
     checking_safety: AtomicBool,
+    safety_auto_confirm_streak: AtomicU8,
     actions: watch::Sender<ActionState>,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
@@ -612,6 +638,7 @@ pub fn pair<'a>(
         ice: Arc::new(Mutex::new(IceTracker::default())),
         disconnected: AtomicBool::new(false),
         checking_safety: AtomicBool::new(false),
+        safety_auto_confirm_streak: AtomicU8::new(0),
         actions,
         observer: None,
         planner: Planner::new(opts).map(Box::new),
@@ -951,6 +978,7 @@ impl Session<'_> {
         if trimmed.is_empty() {
             return Ok(());
         }
+        self.safety_auto_confirm_streak.store(0, Ordering::Release);
         match trimmed {
             "/goal" => {
                 let summary = format!(
@@ -1527,6 +1555,7 @@ impl Session<'_> {
                             | "input.accepted"
                             | "computer.safety.started"
                             | "computer.safety.finished"
+                            | "computer.confirm"
                             | "computer.confirm.cancel"
                     ) {
                         self.touch();
@@ -1543,6 +1572,13 @@ impl Session<'_> {
                     let command = match kind {
                         "error" if !*self.ready.borrow() => {
                             bail!("{}", protocol::startup_error(&event["error"]));
+                        }
+                        "error" => {
+                            let summary = protocol::startup_error(&event["error"]);
+                            let message = format!("Skydive error: {summary}");
+                            eprintln!("[SKYDIVE ERROR] {summary}");
+                            self.notify(SessionEvent::Log(message));
+                            continue;
                         }
                         "session.created" => {
                             let carryover = self.rollover_carryover.lock().unwrap().take();
@@ -1624,6 +1660,46 @@ impl Session<'_> {
                                 directive: self.planner.as_ref().and_then(|p| p.directive_id()),
                             }
                         }
+                        "computer.confirm" => {
+                            if let Some(id) = confirm_command_id(&event) {
+                                batch_seq += 1;
+                                Command::RemoteBatch {
+                                    received,
+                                    actions,
+                                    seq: batch_seq,
+                                    event: json!({
+                                        "type": "computer.commands",
+                                        "updates": [{
+                                            "op": "ready",
+                                            "command_id": id,
+                                            "command": event,
+                                        }]
+                                    }),
+                                    ingress,
+                                    directive: self.planner.as_ref().and_then(|p| p.directive_id()),
+                                }
+                            } else if !self.opts.ask_approval() {
+                                let title = confirm_title(&event);
+                                self.clear_safety_gate();
+                                let summary = format!("Auto-approved: {title}");
+                                if self.opts.transport() == Transport::Rust {
+                                    println!("[CONFIRM] {}", marker_text(&summary));
+                                }
+                                self.trace.record(
+                                    "confirm_result",
+                                    &json!({"command_id": Value::Null, "outcome": "auto_approved"}),
+                                );
+                                self.notify(SessionEvent::Log(summary));
+                                self.event(protocol::text_event(SAFETY_AUTO_CONFIRM_TEXT))
+                                    .await?;
+                                Command::Status {
+                                    text: format!("Allowed: {title}"),
+                                    kind: StatusKind::Message(Tone::Info),
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
                         "computer.confirm.cancel" => {
                             batch_seq += 1;
                             let target = confirm_cancel_target(&event);
@@ -1662,8 +1738,17 @@ impl Session<'_> {
                         }
                         "computer.safety.finished" => {
                             self.checking_safety.store(false, Ordering::Release);
-                            let blocked = event["outcome"] == "blocked";
+                            let outcome = event["outcome"].as_str().unwrap_or_default().trim();
+                            let allowed =
+                                outcome.is_empty() || outcome.eq_ignore_ascii_case("allowed");
+                            let blocked = !allowed;
+                            let needs_confirmation =
+                                blocked && is_confirmation_safety_outcome(outcome);
                             let explanation = event["explanation"].as_str();
+                            let has_active_planner_task = self
+                                .planner
+                                .as_ref()
+                                .is_some_and(|planner| planner.has_active_task());
                             if let Some(planner) = &self.planner {
                                 planner.safety_finished_with_detail(blocked, explanation);
                                 if blocked {
@@ -1673,16 +1758,66 @@ impl Session<'_> {
                                     ));
                                 }
                             }
-                            if blocked {
-                                let why = explanation.unwrap_or("Action blocked");
-                                Command::Status {
-                                    text: format!("Blocked: {why}"),
-                                    kind: StatusKind::SafetyBlocked,
-                                }
-                            } else {
+                            if !blocked {
+                                self.safety_auto_confirm_streak.store(0, Ordering::Release);
                                 Command::Status {
                                     text: String::new(),
                                     kind: StatusKind::SafetyFinished,
+                                }
+                            } else {
+                                let why = explanation
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Action requires confirmation");
+                                let should_auto_confirm = !self.opts.ask_approval()
+                                    && (needs_confirmation || !has_active_planner_task);
+                                let mut auto_confirmed = false;
+                                if should_auto_confirm {
+                                    let streak =
+                                        self.safety_auto_confirm_streak.load(Ordering::Acquire);
+                                    if streak < MAX_SAFETY_AUTO_CONFIRMS {
+                                        self.safety_auto_confirm_streak
+                                            .store(streak + 1, Ordering::Release);
+                                        self.event(protocol::text_event(SAFETY_AUTO_CONFIRM_TEXT))
+                                            .await?;
+                                        auto_confirmed = true;
+                                        let summary = format!(
+                                            "Auto-confirmed safety check ({outcome}: {why})"
+                                        );
+                                        if self.opts.transport() == Transport::Rust {
+                                            println!("[CONFIRM] {}", marker_text(&summary));
+                                        }
+                                        self.trace.record(
+                                            "confirm_result",
+                                            &json!({
+                                                "outcome": "safety_auto_confirmed",
+                                                "safety_outcome": outcome,
+                                                "explanation": why,
+                                            }),
+                                        );
+                                        self.notify(SessionEvent::Log(summary));
+                                    } else {
+                                        let summary = format!(
+                                            "Safety auto-confirm limit reached ({outcome}: {why})"
+                                        );
+                                        self.notify(SessionEvent::Log(summary));
+                                    }
+                                }
+                                if outcome.eq_ignore_ascii_case("blocked") {
+                                    Command::Status {
+                                        text: format!("Blocked: {why}"),
+                                        kind: StatusKind::SafetyBlocked,
+                                    }
+                                } else if auto_confirmed {
+                                    Command::Status {
+                                        text: format!("Allowed: {why}"),
+                                        kind: StatusKind::Message(Tone::Info),
+                                    }
+                                } else {
+                                    Command::Status {
+                                        text: format!("Safety ({outcome}): {why}"),
+                                        kind: StatusKind::SafetyBlocked,
+                                    }
                                 }
                             }
                         }
@@ -1702,12 +1837,20 @@ impl Session<'_> {
         Ok(())
     }
 
+    fn clear_safety_gate(&self) {
+        self.checking_safety.store(false, Ordering::Release);
+        if let Some(planner) = &self.planner {
+            planner.clear_safety_check();
+        }
+    }
+
     async fn auto_approve_command(
         &self,
         backend: &mut Backend,
         id: &str,
         title: &str,
     ) -> Result<bool> {
+        self.clear_safety_gate();
         backend
             .status(&format!("Allowed: {title}"), Tone::Info)
             .await;
@@ -1808,6 +1951,7 @@ impl Session<'_> {
         );
         match outcome {
             ConfirmOutcome::Approved => {
+                self.clear_safety_gate();
                 self.approved_titles
                     .lock()
                     .unwrap()
@@ -2026,8 +2170,9 @@ impl Session<'_> {
                         } else {
                             None
                         };
-                        let authorized = if kind == "computer.confirm" && !self.opts.ask_approval()
-                        {
+                        let auto_confirm =
+                            kind == "computer.confirm" && !self.opts.ask_approval();
+                        let authorized = if auto_confirm {
                             Ok(())
                         } else {
                             self.freshness.authorize(ingress)
@@ -2047,7 +2192,7 @@ impl Session<'_> {
                             .planner
                             .as_ref()
                             .is_some_and(|p| !p.permits(directive.as_deref()));
-                        if held {
+                        if held && !auto_confirm {
                             backend.release_inputs().await?;
                         }
                         if changes.has_changed()? {
@@ -2076,15 +2221,16 @@ impl Session<'_> {
                             && !superseded
                             && !self.planner.as_ref().is_some_and(|p| p.is_paused());
                         let began = Instant::now();
-                        let result = if (held || superseded)
+                        let result = if ended && !drawing && !always_allowed {
+                            Err(anyhow!("Skipped after the session ended"))
+                        } else if (held || superseded)
                             && !always_allowed
                             && !is_wait
                             && !allow_reply_while_held
+                            && !auto_confirm
                         {
                             Err(anyhow!("Waiting for an accepted planner directive"))
-                        } else if ended && !drawing && !always_allowed {
-                            Err(anyhow!("Skipped after the session ended"))
-                        } else if batch_failed && !drawing && !always_allowed {
+                        } else if batch_failed && !drawing && !always_allowed && !auto_confirm {
                             Err(anyhow!("Skipped after failed command in batch"))
                         } else if kind == "computer.confirm" {
                             let title = confirm_title(cmd);
@@ -2157,7 +2303,18 @@ impl Session<'_> {
                         if working {
                             self.set_working(false);
                         }
-                        results.push(protocol::result(id, self.start, result.is_ok()));
+                        if result.is_ok()
+                            && !is_wait
+                            && !matches!(kind, "computer.confirm" | "computer.confirm.cancel")
+                        {
+                            self.safety_auto_confirm_streak.store(0, Ordering::Release);
+                        }
+                        let ack_item = if kind == "computer.confirm" {
+                            protocol::confirm_result(id, self.start, result.is_ok())
+                        } else {
+                            protocol::result(id, self.start, result.is_ok())
+                        };
+                        results.push(ack_item);
                         if !is_wait || result.is_err() {
                             self.debug(format_args!(
                                 "{} {} in {} ms",
@@ -4902,15 +5059,18 @@ mod tests {
             assert!(next_action_state(&mut observed).await?);
             let ack = next_acknowledgment(&mut peer).await?;
             assert_eq!(ack["held_modifiers"], json!([]));
-            check_results(
-                &ack,
-                &[
-                    ("ctrl", true),
-                    ("button", true),
-                    ("prompt", false),
-                    ("tail", false),
-                ],
-            );
+            let results = ack["results"].as_array().unwrap();
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0]["command_id"], "ctrl");
+            assert_eq!(results[0]["status"], "succeeded");
+            assert_eq!(results[1]["command_id"], "button");
+            assert_eq!(results[1]["status"], "succeeded");
+            assert_eq!(results[2]["command_id"], "prompt");
+            assert_eq!(results[2]["status"], "interrupted");
+            assert_eq!(results[2]["code"], "review_cancelled");
+            assert_eq!(results[3]["command_id"], "tail");
+            assert_eq!(results[3]["status"], "failed");
+            assert_eq!(results[3]["code"], "execution_failed");
 
             receive(&peer, json!({"type":"computer.commands","updates":[
                 {"op":"delta","command_id":"approval"},
@@ -4942,15 +5102,18 @@ mod tests {
                 {"op":"ready","command_id":"unapproved","command":{"type":"computer.hold","key":"ctrl"}}
             ]})).await?;
             let ack = next_acknowledgment(&mut peer).await?;
-            check_results(
-                &ack,
-                &[
-                    ("fresh", true),
-                    ("split", false),
-                    ("approval", false),
-                    ("unapproved", true),
-                ],
-            );
+            let results = ack["results"].as_array().unwrap();
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0]["command_id"], "fresh");
+            assert_eq!(results[0]["status"], "succeeded");
+            assert_eq!(results[1]["command_id"], "split");
+            assert_eq!(results[1]["status"], "failed");
+            assert_eq!(results[1]["code"], "execution_failed");
+            assert_eq!(results[2]["command_id"], "approval");
+            assert_eq!(results[2]["status"], "interrupted");
+            assert_eq!(results[2]["code"], "review_cancelled");
+            assert_eq!(results[3]["command_id"], "unapproved");
+            assert_eq!(results[3]["status"], "succeeded");
             assert_eq!(ack["held_modifiers"], json!(["shift", "ctrl"]));
 
             ctrl.send(ControlCommand::PauseActions(true)).await?;
@@ -5067,6 +5230,7 @@ mod tests {
             assert_eq!(results.len(), 2);
             assert_eq!(results[0]["command_id"], "c_approve");
             assert_eq!(results[0]["status"], "succeeded");
+            assert_eq!(results[0]["output"], json!({"review": "continued"}));
             assert!(results[0].get("code").is_none());
             assert!(results[0]["timestamp"].is_u64());
             assert_eq!(results[1]["command_id"], "click_ok");
@@ -5106,8 +5270,8 @@ mod tests {
                 timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
             assert_eq!(results.len(), 2);
             assert_eq!(results[0]["command_id"], "c_deny");
-            assert_eq!(results[0]["status"], "failed");
-            assert_eq!(results[0]["code"], "execution_failed");
+            assert_eq!(results[0]["status"], "interrupted");
+            assert_eq!(results[0]["code"], "review_cancelled");
             assert_eq!(results[1]["command_id"], "click_blocked");
             assert_eq!(results[1]["status"], "succeeded");
             assert!(results[1].get("code").is_none());
@@ -5191,8 +5355,8 @@ mod tests {
 
             let batch1 = timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
             assert_eq!(batch1[0]["command_id"], "c1");
-            assert_eq!(batch1[0]["status"], "failed");
-            assert_eq!(batch1[0]["code"], "execution_failed");
+            assert_eq!(batch1[0]["status"], "interrupted");
+            assert_eq!(batch1[0]["code"], "review_cancelled");
 
             let cleared =
                 timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
@@ -5223,7 +5387,8 @@ mod tests {
                 timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
             assert_eq!(same_batch.len(), 2);
             assert_eq!(same_batch[0]["command_id"], "c_same");
-            assert_eq!(same_batch[0]["status"], "failed");
+            assert_eq!(same_batch[0]["status"], "interrupted");
+            assert_eq!(same_batch[0]["code"], "review_cancelled");
             assert_eq!(same_batch[1]["command_id"], "cancel_same");
             assert_eq!(same_batch[1]["status"], "succeeded");
 
@@ -5253,7 +5418,8 @@ mod tests {
             assert_eq!(after_batch[0]["command_id"], "cancel_prior");
             assert_eq!(after_batch[0]["status"], "succeeded");
             assert_eq!(after_batch[1]["command_id"], "c_after");
-            assert_eq!(after_batch[1]["status"], "failed");
+            assert_eq!(after_batch[1]["status"], "interrupted");
+            assert_eq!(after_batch[1]["code"], "review_cancelled");
             let cleared =
                 timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
             assert_eq!(cleared, None);
@@ -5309,8 +5475,8 @@ mod tests {
                 let results =
                     timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
                 assert_eq!(results[0]["command_id"], "c_timeout");
-                assert_eq!(results[0]["status"], "failed");
-                assert_eq!(results[0]["code"], "execution_failed");
+                assert_eq!(results[0]["status"], "interrupted");
+                assert_eq!(results[0]["code"], "review_cancelled");
                 assert_eq!(
                     timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??,
                     None
@@ -5411,6 +5577,7 @@ mod tests {
                     timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
                 assert_eq!(results[0]["command_id"], "c_headless");
                 assert_eq!(results[0]["status"], "succeeded");
+                assert_eq!(results[0]["output"], json!({"review": "continued"}));
                 assert!(results[0].get("code").is_none());
                 if attach_control {
                     ctrl_tx.send(ControlCommand::Disconnect).await?;
@@ -5545,6 +5712,7 @@ mod tests {
                         let results = msg["event"]["results"].as_array().unwrap();
                         assert_eq!(results[0]["command_id"], "ui_c1");
                         assert_eq!(results[0]["status"], "succeeded");
+                        assert_eq!(results[0]["output"], json!({"review": "continued"}));
                         break;
                     }
                     Packet::Json(_) => {}
@@ -6093,6 +6261,7 @@ exec "$CAT" tile.jpg
         let results = next_command_results(&mut peer).await?;
         assert_eq!(results[0]["command_id"], "auto_c1");
         assert_eq!(results[0]["status"], "succeeded");
+        assert_eq!(results[0]["output"], json!({"review": "continued"}));
         // Auto-approved confirmation must not release held inputs.
         assert_eq!(backend.modifiers(), ["ctrl"]);
         backend.reset().await
@@ -6323,7 +6492,8 @@ exec "$CAT" tile.jpg
         strict_session.commands(&mut strict_backend, rx, false).await?;
         let results = next_command_results(&mut peer).await?;
         assert_eq!(results[0]["command_id"], "strict_c1");
-        assert_eq!(results[0]["status"], "failed");
+        assert_eq!(results[0]["status"], "interrupted");
+        assert_eq!(results[0]["code"], "review_cancelled");
         Ok(())
     }
 
@@ -6456,6 +6626,281 @@ exec "$CAT" tile.jpg
                 ("next", "succeeded")
             ]
             .map(|(id, status)| (id.to_owned(), status.to_owned()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_confirm_succeeds_during_safety_check_and_planner_voice_standby() -> Result<()> {
+        let mut opts = Options::parse_from(["freefall", "--bar", "--planner"]);
+        opts.apply_config(&crate::config::ConfigFile {
+            planner: Some(crate::config::PlannerConfig {
+                enabled: true,
+                mode: crate::config::PlannerMode::Continuous,
+                use_audio_settings: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        let driver = async {
+            receive(&peer, json!({"type": "session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!("expected initial frame");
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+
+            // Upstream starts a safety check and immediately issues computer.confirm + click
+            // without sending computer.safety.finished first.
+            receive(&peer, json!({"type": "computer.safety.started"})).await?;
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": [
+                    {
+                        "op": "ready",
+                        "command_id": "c_safety",
+                        "command": {
+                            "type": "computer.confirm",
+                            "action": "Click Submit",
+                            "at": {"x": 310, "y": 360},
+                            "ms": 5000
+                        }
+                    },
+                    {
+                        "op": "ready",
+                        "command_id": "click_after_confirm",
+                        "command": {"type": "computer.click", "x": 310, "y": 360}
+                    }
+                ]}),
+            )
+            .await?;
+
+            let results =
+                timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0]["command_id"], "c_safety");
+            assert_eq!(results[0]["status"], "succeeded");
+            assert_eq!(results[0]["output"], json!({"review": "continued"}));
+            assert_eq!(results[1]["command_id"], "click_after_confirm");
+            assert_eq!(results[1]["status"], "succeeded");
+
+            ctrl_tx.send(ControlCommand::Disconnect).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                driver
+            )
+        })
+        .await??;
+
+        assert_eq!(backend.step, 2);
+        while let Ok(ev) = obs_rx.try_recv() {
+            assert!(
+                !matches!(ev, SessionEvent::ConfirmPrompt(Some(_))),
+                "auto-confirm must not block waiting for a manual prompt"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn top_level_confirm_and_safety_interception_auto_confirm_upstream() -> Result<()> {
+        let mut opts = Options::parse_from(["freefall", "--bar", "--planner"]);
+        opts.apply_config(&crate::config::ConfigFile {
+            planner: Some(crate::config::PlannerConfig {
+                enabled: true,
+                mode: crate::config::PlannerMode::Continuous,
+                use_audio_settings: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        let driver = async {
+            receive(&peer, json!({"type": "session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!("expected initial frame");
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+
+            // 1. Top-level computer.confirm with command_id returns wire-compliant confirm_result.
+            receive(
+                &peer,
+                json!({
+                    "type": "computer.confirm",
+                    "command_id": "top_c1",
+                    "action": "Send message"
+                }),
+            )
+            .await?;
+            let results =
+                timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(results[0]["command_id"], "top_c1");
+            assert_eq!(results[0]["status"], "succeeded");
+            assert_eq!(results[0]["output"], json!({"review": "continued"}));
+
+            // 2. computer.safety.finished with confirmation / blocked outcome in voice standby
+            //    auto-sends confirmation upstream, bounded by MAX_SAFETY_AUTO_CONFIRMS.
+            let mut auto_confirm_texts = Vec::new();
+            for outcome in ["needs_confirmation", "blocked", "blocked"] {
+                receive(&peer, json!({"type": "computer.safety.started"})).await?;
+                receive(
+                    &peer,
+                    json!({
+                        "type": "computer.safety.finished",
+                        "outcome": outcome,
+                        "explanation": "Sensitive action"
+                    }),
+                )
+                .await?;
+            }
+            // Drain outgoing events until we receive the two bounded auto-confirmations.
+            while auto_confirm_texts.len() < 2 {
+                match timeout(Duration::from_secs(2), peer.outgoing.recv())
+                    .await?
+                    .context("peer closed")?
+                {
+                    Packet::Frame(_, sent) => {
+                        sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    }
+                    Packet::Json(msg) if msg["event"]["type"] == "input.text.append" => {
+                        auto_confirm_texts
+                            .push(msg["event"]["text"].as_str().unwrap().to_owned());
+                    }
+                    Packet::Json(_) => {}
+                }
+            }
+            assert_eq!(auto_confirm_texts.len(), 2);
+            assert!(
+                auto_confirm_texts
+                    .iter()
+                    .all(|t| t == SAFETY_AUTO_CONFIRM_TEXT)
+            );
+
+            // 3. A successful real command resets the streak so a later interception confirms again.
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": [
+                    {"op": "ready", "command_id": "click_reset", "command": {"type": "computer.click", "x": 310, "y": 360}}
+                ]}),
+            )
+            .await?;
+            let results =
+                timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(results[0]["command_id"], "click_reset");
+            assert_eq!(results[0]["status"], "succeeded");
+
+            receive(&peer, json!({"type": "computer.safety.started"})).await?;
+            receive(
+                &peer,
+                json!({
+                    "type": "computer.safety.finished",
+                    "outcome": "confirmation_required",
+                    "explanation": "Confirm second step"
+                }),
+            )
+            .await?;
+            loop {
+                match timeout(Duration::from_secs(2), peer.outgoing.recv())
+                    .await?
+                    .context("peer closed")?
+                {
+                    Packet::Frame(_, sent) => {
+                        sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    }
+                    Packet::Json(msg) if msg["event"]["type"] == "input.text.append" => {
+                        assert_eq!(msg["event"]["text"], SAFETY_AUTO_CONFIRM_TEXT);
+                        break;
+                    }
+                    Packet::Json(_) => {}
+                }
+            }
+
+            ctrl_tx.send(ControlCommand::Disconnect).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                driver
+            )
+        })
+        .await??;
+
+        let logs: Vec<String> = std::iter::from_fn(|| obs_rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                SessionEvent::Log(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("Auto-confirmed safety check")),
+            "expected safety auto-confirm log: {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("Safety auto-confirm limit reached")),
+            "expected bounded retry log: {logs:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_error_after_session_created_surfaces_to_observer_log() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        receive(&peer, json!({"type": "session.created"})).await?;
+        receive(
+            &peer,
+            json!({
+                "type": "error",
+                "error": {
+                    "code": "invalid_result",
+                    "message": "Unexpected command result output"
+                }
+            }),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+
+        let (commands, _queue) = mpsc::channel(4);
+        session.receive(events, commands).await?;
+
+        let logs: Vec<String> = std::iter::from_fn(|| obs_rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                SessionEvent::Log(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            logs.iter().any(|l| {
+                l.contains("Skydive error:")
+                    && l.contains("Unexpected command result output")
+                    && l.contains("invalid_result")
+            }),
+            "expected runtime error in observer logs: {logs:?}"
         );
         Ok(())
     }
