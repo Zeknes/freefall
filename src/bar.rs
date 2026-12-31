@@ -1591,6 +1591,7 @@ pub struct BarState {
     pub wake_ready: bool,
     pub overlay: bool,
     pub live_overlay: Option<bool>,
+    pub live_ink: bool,
     pub mirror_preview: bool,
     pub mirror_preview_starting: bool,
     pub webos_paired_tvs: Vec<crate::backend::webos::PairedTv>,
@@ -1686,6 +1687,7 @@ impl BarState {
             wake_ready: false,
             overlay,
             live_overlay: None,
+            live_ink: false,
             mirror_preview: false,
             mirror_preview_starting: false,
             webos_paired_tvs,
@@ -1752,6 +1754,7 @@ impl BarState {
         self.mirror_preview = false;
         self.mirror_preview_starting = false;
         self.live_overlay = None;
+        self.live_ink = false;
         Some(BarAction::SetMode(next))
     }
 
@@ -1774,6 +1777,7 @@ impl BarState {
         self.mirror_preview = false;
         self.mirror_preview_starting = false;
         self.live_overlay = None;
+        self.live_ink = false;
         Some(BarAction::SelectWebosTv(Some(tv_id)))
     }
 
@@ -1809,6 +1813,7 @@ impl BarState {
             self.mirror_preview = false;
             self.mirror_preview_starting = false;
             self.live_overlay = None;
+            self.live_ink = false;
             return Some(BarAction::ToggleMirrorPreview);
         }
         if self.base_opts.ios_text_only() {
@@ -2465,6 +2470,7 @@ impl BarState {
         self.live_planner = Some(self.base_opts.planner_enabled());
         self.applied_session_context = Some(session_context.clone().unwrap_or_default());
         self.live_overlay = None;
+        self.live_ink = false;
         self.mic_level = 0.0;
         self.status_line = "Connecting to Skydive…".into();
         self.status_tone = Tone::Info;
@@ -2486,6 +2492,7 @@ impl BarState {
         self.connection = ConnectionState::Disconnected;
         self.live_mic = None;
         self.live_overlay = None;
+        self.live_ink = false;
         self.mic_level = 0.0;
         self.on_session_disconnected(was_active);
         self.apply_event(SessionEvent::Status {
@@ -2582,6 +2589,7 @@ impl BarState {
     pub fn apply_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::State(state) => {
+                let prev = self.connection;
                 let was_active = self.is_active();
                 self.connection = state;
                 match state {
@@ -2592,7 +2600,10 @@ impl BarState {
                             self.applied_session_context =
                                 Some(self.session_context.trim().to_owned());
                         }
-                        self.live_overlay = None;
+                        if prev != ConnectionState::Connecting {
+                            self.live_overlay = None;
+                            self.live_ink = false;
+                        }
                         self.mic_level = 0.0;
                         self.status_line = "Connecting to Skydive…".into();
                         self.status_tone = Tone::Info;
@@ -2612,6 +2623,7 @@ impl BarState {
                     ConnectionState::Disconnected => {
                         self.live_mic = None;
                         self.live_overlay = None;
+                        self.live_ink = false;
                         self.mic_level = 0.0;
                         self.pending_confirm = None;
                         self.on_session_disconnected(was_active);
@@ -2698,10 +2710,16 @@ impl BarState {
                     || line.starts_with("[FATAL]")
                     || line.starts_with("[JS ERR]")
                     || line.starts_with("[JS REJECT]");
+                let is_warning = !is_error
+                    && (line.contains("WARNING:") || line.starts_with("[CAPTURE] WARNING"));
                 let kind = if is_error {
                     self.status_line = line.clone();
                     self.status_tone = Tone::Error;
                     LogKind::Error
+                } else if is_warning {
+                    self.status_line = line.clone();
+                    self.status_tone = Tone::Warning;
+                    LogKind::Warning
                 } else {
                     LogKind::Status
                 };
@@ -2711,6 +2729,14 @@ impl BarState {
             SessionEvent::OverlayVisible(visible) => {
                 if self.connection != ConnectionState::Disconnected {
                     self.live_overlay = Some(visible);
+                }
+            }
+            SessionEvent::OverlayHasInk(has_ink) => {
+                if self.connection != ConnectionState::Disconnected {
+                    self.live_ink = has_ink;
+                    if has_ink && self.live_overlay.is_none() {
+                        self.live_overlay = Some(true);
+                    }
                 }
             }
             SessionEvent::MicLevel(level) => {
@@ -2733,6 +2759,7 @@ impl BarState {
                 self.local_input = active && self.connection == ConnectionState::Connected;
             }
             SessionEvent::Cleared => {
+                self.live_ink = false;
                 self.push_log(LogKind::Status, "Overlay cleared");
                 if self.connection == ConnectionState::Demo {
                     self.connection = ConnectionState::Disconnected;
@@ -5846,7 +5873,7 @@ impl BarApp {
                     {
                         self.dispatch(action);
                     }
-                    let clear = overlay_clear_button(ui, &self.palette);
+                    let clear = overlay_clear_button(ui, &self.palette, self.state.live_ink);
                     if clear.clicked() {
                         self.dispatch(BarAction::ClearOverlay);
                     }
@@ -7182,6 +7209,22 @@ impl BarApp {
                             .on_hover_text("Show each command, its result and connection events");
                     });
                 });
+
+                if let Some(path) = crate::log_file::active_log_path() {
+                    let display = display_path(&path);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Log file: {display}"))
+                                    .size(10.5)
+                                    .color(p.faint),
+                            )
+                            .selectable(true)
+                            .truncate(),
+                        )
+                        .on_hover_text(path.display().to_string());
+                    });
+                }
 
                 let (sep, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -10167,11 +10210,16 @@ fn paint_eraser(painter: &egui::Painter, center: Pos2, color: Color32) {
     );
 }
 
-fn overlay_clear_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+fn overlay_clear_button(ui: &mut egui::Ui, p: &Palette, has_ink: bool) -> egui::Response {
+    let tint = if has_ink {
+        p.accent_tint()
+    } else {
+        p.ghost_tint()
+    };
     let response = button_raw(
         ui,
         "",
-        p.ghost_tint(),
+        tint,
         Lead::Eraser,
         true,
         ButtonSpec::CLOSE,
@@ -15802,5 +15850,56 @@ mod tests {
             find_eraser_center(&out_hidden.shapes).is_none(),
             "clear-annotations icon should not appear when live_overlay is None"
         );
+    }
+
+    #[test]
+    fn duplicate_connecting_preserves_live_overlay_and_ink_events_keep_clear_button_visible() {
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        let mut state = BarState::new(opts);
+
+        // Mirrors native session startup: connect_action sets Connecting, Backend::open emits
+        // LiveOverlay(Some(true)), then native::run_controlled emits Connecting again.
+        let _ = state.connect_action();
+        assert_eq!(state.connection, ConnectionState::Connecting);
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert_eq!(state.live_overlay, Some(true));
+
+        state.apply_event(SessionEvent::State(ConnectionState::Connecting));
+        assert_eq!(
+            state.live_overlay,
+            Some(true),
+            "duplicate Connecting event must not wipe live_overlay"
+        );
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert_eq!(state.live_overlay, Some(true));
+
+        // Even if live_overlay were somehow None, drawing ink promotes it and sets live_ink.
+        state.live_overlay = None;
+        state.apply_event(SessionEvent::OverlayHasInk(true));
+        assert_eq!(state.live_overlay, Some(true));
+        assert!(state.live_ink);
+
+        // Clearing or dismissing the last card resets live_ink.
+        state.apply_event(SessionEvent::OverlayHasInk(false));
+        assert!(!state.live_ink);
+        assert_eq!(state.live_overlay, Some(true));
+
+        state.apply_event(SessionEvent::OverlayHasInk(true));
+        assert!(state.live_ink);
+        state.apply_event(SessionEvent::Cleared);
+        assert!(!state.live_ink);
+
+        // Black-frame capture warning renders as Warning tone & LogKind::Warning.
+        state.apply_event(SessionEvent::Log(
+            "[CAPTURE] WARNING: captured frames appear completely black".into(),
+        ));
+        assert!(matches!(state.status_tone, Tone::Warning));
+        assert_eq!(state.logs.back().unwrap().kind, LogKind::Warning);
+
+        // Disconnecting resets both live_overlay and live_ink.
+        state.apply_event(SessionEvent::OverlayHasInk(true));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.live_overlay, None);
+        assert!(!state.live_ink);
     }
 }

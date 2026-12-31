@@ -278,10 +278,25 @@ mod tests {
         assert_eq!(areas.len(), 2);
         assert_eq!(areas[0].1, Target::Item(1));
         assert_eq!(areas[1].1, Target::Item(0));
-        for &((x, y, w, h), _) in &areas {
+        let (_, scale) = ink.view_transform(2560, 1440, None);
+        for &((x, y, w, h), target) in &areas {
             assert!(x >= 0 && y >= 0 && x + w <= 2560 && y + h <= 1440);
-            assert!((44..=52).contains(&w), "expected 2x hit width, got {w}");
-            assert!((44..=52).contains(&h), "expected 2x hit height, got {h}");
+            assert!((40..=52).contains(&w), "expected 2x hit width, got {w}");
+            assert!((40..=52).contains(&h), "expected 2x hit height, got {h}");
+            let Target::Item(idx) = target else {
+                panic!("expected card target");
+            };
+            let InkItem::Card(card) = &ink.items[idx] else {
+                panic!("expected card item");
+            };
+            let rect = card.background_rect().transform(scale).unwrap();
+            assert!(
+                x as f32 >= rect.left() - 1.0
+                    && (x + w) as f32 <= rect.right() + 1.0
+                    && y as f32 >= rect.top() - 1.0
+                    && (y + h) as f32 <= rect.bottom() + 1.0,
+                "close button ({x},{y},{w},{h}) must stay inside card rect {rect:?}"
+            );
         }
 
         // Verify the rendered × badge has bright foreground pixels at each close button center.
@@ -304,6 +319,49 @@ mod tests {
 
         // Clicking empty space outside the remaining close button returns None.
         assert_eq!(ink.hit_card_close((10, 10), (2560, 1440), None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn card_close_buttons_avoid_top_bar_and_stay_inside_card_bounds() -> Result<()> {
+        let mut ink = Ink::new(1280, 720);
+        ink.enable_card_close();
+        ink.set_display_scale(2.0);
+        // Anchor right at the top-center where the floating control bar sits (y=0..60 logical).
+        ink.apply(&json!({
+            "type": "text1",
+            "points": [[560, 0]],
+            "text": "Top reply near floating bar"
+        }))?;
+        let [InkItem::Card(card)] = ink.items.as_slice() else {
+            panic!("expected single card");
+        };
+        assert!(
+            card.background_rect().top() >= 64.0,
+            "card top ({}) should clear the top floating bar safe margin",
+            card.background_rect().top()
+        );
+        let areas = ink.card_close_areas(2560, 1440, None);
+        assert_eq!(areas.len(), 1);
+        let (x, y, w, h) = areas[0].0;
+        let (_, scale) = ink.view_transform(2560, 1440, None);
+        let rect = card.background_rect().transform(scale).unwrap();
+        // Top floating bar occupies ~10..60 logical px -> 20..120 buffer px at 2x.
+        assert!(
+            y >= 128,
+            "close button top ({y}) must not overlap top floating bar region (<= 120)"
+        );
+        assert!(
+            x >= 0 && x + w <= 2560 && y + h <= 1440,
+            "close button ({x},{y},{w},{h}) must stay inside screen bounds"
+        );
+        assert!(
+            x as f32 >= rect.left() - 1.0
+                && (x + w) as f32 <= rect.right() + 1.0
+                && y as f32 >= rect.top() - 1.0
+                && (y + h) as f32 <= rect.bottom() + 1.0,
+            "close button ({x},{y},{w},{h}) must not protrude outside card rect {rect:?}"
+        );
         Ok(())
     }
 }

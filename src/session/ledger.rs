@@ -754,6 +754,51 @@ pub(crate) fn video_frame_fingerprint(frame: &VideoFrame) -> Option<[u8; 64]> {
     }
 }
 
+pub(crate) const BLACK_FRAME_LUMA_MAX: u8 = 2;
+pub(crate) const BLACK_FRAME_ALERT_THRESHOLD: u32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlackFrameTransition {
+    None,
+    Alert { consecutive: u32 },
+    Recovered,
+}
+
+/// Detects streaks of completely black captured frames (e.g. Niri `block-out-from "screen-capture"`
+/// on a fullscreen overlay) using the 8x8 luma fingerprint.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlackFrameDetector {
+    consecutive_black: u32,
+    alerted: bool,
+}
+
+impl BlackFrameDetector {
+    pub(crate) fn is_black(fp: &[u8; 64]) -> bool {
+        fp.iter().all(|&luma| luma <= BLACK_FRAME_LUMA_MAX)
+    }
+
+    pub(crate) fn observe(&mut self, fp: &[u8; 64]) -> BlackFrameTransition {
+        if Self::is_black(fp) {
+            self.consecutive_black = self.consecutive_black.saturating_add(1);
+            if !self.alerted && self.consecutive_black >= BLACK_FRAME_ALERT_THRESHOLD {
+                self.alerted = true;
+                return BlackFrameTransition::Alert {
+                    consecutive: self.consecutive_black,
+                };
+            }
+            BlackFrameTransition::None
+        } else {
+            self.consecutive_black = 0;
+            if self.alerted {
+                self.alerted = false;
+                BlackFrameTransition::Recovered
+            } else {
+                BlackFrameTransition::None
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RolloverCarryover {
     pub ledger: TaskLedger,
@@ -768,6 +813,36 @@ pub struct RolloverCarryover {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn black_frame_detector_alerts_at_five_consecutive_frames_and_recovers() {
+        let mut detector = BlackFrameDetector::default();
+        let black = [0u8; 64];
+        let near_black = [2u8; 64];
+        let mut bright = [0u8; 64];
+        bright[17] = 3;
+
+        for _ in 0..4 {
+            assert_eq!(detector.observe(&black), BlackFrameTransition::None);
+        }
+        assert_eq!(
+            detector.observe(&near_black),
+            BlackFrameTransition::Alert { consecutive: 5 }
+        );
+        // Repeated black frames after alerting do not spam duplicate alerts.
+        assert_eq!(detector.observe(&black), BlackFrameTransition::None);
+        // A single non-black cell clears the streak and emits recovery once.
+        assert_eq!(detector.observe(&bright), BlackFrameTransition::Recovered);
+        assert_eq!(detector.observe(&bright), BlackFrameTransition::None);
+        // A subsequent black streak alerts again after 5 consecutive frames.
+        for _ in 0..4 {
+            assert_eq!(detector.observe(&black), BlackFrameTransition::None);
+        }
+        assert_eq!(
+            detector.observe(&black),
+            BlackFrameTransition::Alert { consecutive: 5 }
+        );
+    }
 
     #[test]
     fn goal_is_never_evicted_and_constraints_fold_into_archive() {

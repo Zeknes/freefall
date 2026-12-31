@@ -27,6 +27,7 @@ pub use ink::Tone;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "backend/input_fixture.rs"]
 mod input_fixture;
+pub mod log_file;
 pub mod mirror;
 pub mod native;
 pub mod options;

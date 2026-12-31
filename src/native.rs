@@ -598,6 +598,10 @@ pub async fn run_controlled(
 
         match result {
             Ok(SessionOutcome::Rollover(next_carryover)) if !cancelled => {
+                crate::log_file::record(
+                    "ROLLOVER",
+                    &format!("Initiating session rollover reason=\"{}\"", next_carryover.reason),
+                );
                 trace.record(
                     "rollover",
                     &json!({"transport":"rust","reason":next_carryover.reason}),
@@ -631,6 +635,12 @@ pub async fn run_controlled(
                     && consecutive_rollover_failures < MAX_CONSECUTIVE_ROLLOVER_FAILURES =>
             {
                 consecutive_rollover_failures += 1;
+                crate::log_file::record(
+                    "ROLLOVER",
+                    &format!(
+                        "Reconnect attempt {consecutive_rollover_failures}/{MAX_CONSECUTIVE_ROLLOVER_FAILURES} failed: {e:#}"
+                    ),
+                );
                 let _ = observer.send(SessionEvent::Log(format!(
                     "Reconnect attempt {consecutive_rollover_failures}/{MAX_CONSECUTIVE_ROLLOVER_FAILURES} after session refresh: {e:#}"
                 )));

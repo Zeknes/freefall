@@ -64,6 +64,7 @@ pub(crate) enum Request {
 pub struct Renderer {
     send: mpsc::Sender<Request>,
     status_closed: Arc<Notify>,
+    ink_cleared: Arc<Notify>,
     #[cfg(target_os = "linux")]
     pub(crate) x11_samples: Option<Arc<Vec<Value>>>,
     #[cfg(target_os = "linux")]
@@ -81,6 +82,7 @@ impl Renderer {
             Self {
                 send,
                 status_closed: Arc::default(),
+                ink_cleared: Arc::default(),
                 #[cfg(target_os = "linux")]
                 x11_samples: None,
                 #[cfg(target_os = "linux")]
@@ -213,6 +215,7 @@ impl Renderer {
 
         let (renderer, mut requests) = Self::channel();
         let status_closed = renderer.status_closed.clone();
+        let ink_cleared = renderer.ink_cleared.clone();
         tokio::spawn(async move {
             loop {
                 let request = tokio::select! {
@@ -220,6 +223,10 @@ impl Renderer {
                     _ = select_all(children.iter().map(|c| Box::pin(c.send.closed()))) => None,
                     _ = select_all(children.iter().map(|c| Box::pin(c.status_closed()))) => {
                         status_closed.notify_one();
+                        continue;
+                    }
+                    _ = select_all(children.iter().map(|c| Box::pin(c.ink_cleared()))) => {
+                        ink_cleared.notify_one();
                         continue;
                     }
                 };
@@ -282,6 +289,7 @@ impl Renderer {
     ) -> Result<Self> {
         let (renderer, requests) = Self::channel();
         let status_closed = renderer.status_closed.clone();
+        let ink_cleared = renderer.ink_cleared.clone();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -292,9 +300,14 @@ impl Renderer {
                     Ok(mut overlay) => {
                         overlay.set_text_areas(&views);
                         if started.send(Ok(())).is_ok()
-                            && let Err(e) =
-                                runtime.block_on(overlay.run(screen, requests, &status_closed))
+                            && let Err(e) = runtime.block_on(overlay.run(
+                                screen,
+                                requests,
+                                &status_closed,
+                                &ink_cleared,
+                            ))
                         {
+                            crate::log_file::record("OVERLAY", &format!("Overlay loop error: {e:#}"));
                             eprintln!("[OVERLAY] {e:#}");
                         }
                     }
@@ -420,6 +433,11 @@ impl Renderer {
     /// Resolves each time the user closes the status on the overlay itself.
     pub(crate) async fn status_closed(&self) {
         self.status_closed.notified().await;
+    }
+
+    /// Resolves when the user dismisses the last visible ink item via overlay close buttons.
+    pub(crate) async fn ink_cleared(&self) {
+        self.ink_cleared.notified().await;
     }
 
     #[cfg(test)]

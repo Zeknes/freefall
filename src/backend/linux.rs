@@ -1168,6 +1168,10 @@ impl Linux {
     }
 
     async fn dispatch_niri_binding(&mut self, action: &bindings::NiriBindAction) -> Result<()> {
+        crate::log_file::record(
+            "INPUT",
+            &format!("Intercepted Niri shortcut action={action:?}"),
+        );
         if matches!(
             bindings::dms_ipc_target(action).as_deref(),
             Some("spotlight" | "launcher")
@@ -1490,6 +1494,10 @@ impl Linux {
                         _ => false,
                     },
                 };
+                crate::log_file::record(
+                    "DMS",
+                    &format!("openQuery len={} submit={submit} ok={queried}", query.chars().count()),
+                );
                 if queried {
                     self.dms_query_sent = true;
                     if submit {
@@ -1603,6 +1611,7 @@ impl Linux {
                     _ => false,
                 },
             };
+            crate::log_file::record("DMS", &format!("launcher open ok={opened}"));
             if opened {
                 self.dms = true;
                 self.dms_query_sent = false;

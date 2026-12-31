@@ -84,6 +84,18 @@ fn run(mut opts: Options) -> Result<()> {
         println!("{}", freefall::session::planner_system_prompt(&opts)?);
         return Ok(());
     }
+    let enable_file_log = !(opts.print_context
+        || opts.reset_task_memory
+        || opts.login
+        || opts.check_update
+        || opts.update
+        || opts.install_gnome_extension
+        || opts.probe);
+    if enable_file_log {
+        let _ = freefall::log_file::init_default();
+        let display_mode = protocol::current_display_mode();
+        freefall::log_file::record_startup_summary(&opts, &display_mode);
+    }
     if !(opts.demo
         || opts.print_context
         || opts.install_gnome_extension

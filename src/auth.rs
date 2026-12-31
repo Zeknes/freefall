@@ -241,8 +241,10 @@ impl Credentials {
         account_id: Option<String>,
         source: AuthSource,
     ) -> Self {
+        let access_token = access_token.into();
+        register_redaction_secret(&access_token);
         Self {
-            access_token: access_token.into(),
+            access_token,
             account_id,
             source,
         }
@@ -456,7 +458,26 @@ fn unix_now_secs() -> u64 {
         .as_secs()
 }
 
-fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+static REDACTION_SECRETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn redaction_registry() -> &'static Mutex<Vec<String>> {
+    REDACTION_SECRETS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register a runtime credential (access token, API key) so diagnostic logs never persist it.
+pub fn register_redaction_secret(secret: &str) {
+    let trimmed = secret.trim();
+    if trimmed.len() < 8 {
+        return;
+    }
+    if let Ok(mut list) = redaction_registry().lock()
+        && !list.iter().any(|existing| existing == trimmed)
+    {
+        list.push(trimmed.to_owned());
+    }
+}
+
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_owned();
     for secret in secrets {
         let token = secret.trim();
@@ -464,6 +485,109 @@ fn redact_secrets(text: &str, secrets: &[&str]) -> String {
             out = out.replace(token, "<redacted>");
         }
     }
+    out
+}
+
+/// Scrub registered runtime secrets, common credential env vars, Bearer tokens, JWTs,
+/// `sk-...` API keys, and URL userinfo passwords.
+pub fn redact_known_secrets(text: &str) -> String {
+    let mut out = text.to_owned();
+    if let Ok(list) = redaction_registry().lock() {
+        for secret in list.iter() {
+            if !secret.is_empty() {
+                out = out.replace(secret.as_str(), "<redacted>");
+            }
+        }
+    }
+    for key in [ENV_ACCESS_TOKEN, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 8 {
+                out = out.replace(trimmed, "<redacted>");
+            }
+        }
+    }
+    out = scrub_bearer_tokens(&out);
+    out = scrub_prefixed_tokens(&out, "eyJ", 24, true);
+    out = scrub_prefixed_tokens(&out, "sk-", 16, false);
+    out = scrub_url_userinfo(&out);
+    out
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+fn scrub_bearer_tokens(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rel) = lower[i..].find("bearer ") {
+        let start = i + rel;
+        let token_start = start + "bearer ".len();
+        out.push_str(&text[i..token_start]);
+        let mut end = token_start;
+        while end < bytes.len() && is_token_char(bytes[end]) {
+            end += 1;
+        }
+        if end > token_start + 4 {
+            out.push_str("<redacted>");
+            i = end;
+        } else {
+            i = token_start;
+        }
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
+fn scrub_prefixed_tokens(text: &str, prefix: &str, min_len: usize, require_two_dots: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rel) = text[i..].find(prefix) {
+        let start = i + rel;
+        let mut end = start + prefix.len();
+        while end < bytes.len() && is_token_char(bytes[end]) {
+            end += 1;
+        }
+        let candidate = &text[start..end];
+        let matches = candidate.len() >= min_len
+            && (!require_two_dots || candidate.bytes().filter(|&b| b == b'.').count() >= 2);
+        if matches {
+            out.push_str(&text[i..start]);
+            out.push_str("<redacted>");
+            i = end;
+        } else {
+            out.push_str(&text[i..start + prefix.len()]);
+            i = start + prefix.len();
+        }
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
+fn scrub_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rel) = text[i..].find("://") {
+        let auth_start = i + rel + 3;
+        let tail = &text[auth_start..];
+        let authority_end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\n' | '"' | '\''))
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(&text[i..auth_start]);
+            out.push_str("<redacted>");
+            i = auth_start + at_pos;
+        } else {
+            out.push_str(&text[i..auth_start]);
+            i = auth_start;
+        }
+    }
+    out.push_str(&text[i..]);
     out
 }
 

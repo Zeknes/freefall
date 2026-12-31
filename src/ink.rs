@@ -330,6 +330,7 @@ impl TextBlock {
             lines: &self.text.lines,
             reveals: None,
             pad_x: 0.0,
+            pad_right: 0.0,
             pad_y: 0.0,
             box_w: self.text.width,
             box_h: self.text.height(),
@@ -539,6 +540,7 @@ struct TextLayout<'a> {
     lines: &'a [ShapedLine],
     reveals: Option<&'a [LineReveal]>,
     pad_x: f32,
+    pad_right: f32,
     pad_y: f32,
     box_w: f32,
     box_h: f32,
@@ -560,7 +562,7 @@ fn rasterize_shaped_lines(
     let text_color = layout.color.to_text_color();
     let (ox, oy) = origin;
     let (dx, dy) = subpixel;
-    let text_w = layout.box_w - 2.0 * layout.pad_x;
+    let text_w = (layout.box_w - layout.pad_x - layout.pad_right).max(0.0);
     let mut top = layout.pad_y;
     for (index, line) in layout.lines.iter().enumerate() {
         let y = top + line.baseline;
@@ -1298,10 +1300,16 @@ impl Ink {
         let rect = card.background_rect().transform(transform)?;
         rect.intersect(&canvas)?;
         let scale = self.display_scale;
-        let half = (12.0 * scale).round().max(1.0);
-        let inset = 4.0 * scale;
-        let cx = (rect.right() - inset).clamp(half, (width as f32 - half).max(half));
-        let cy = (rect.top() + inset).clamp(half, (height as f32 - half).max(half));
+        let half = (11.0 * scale).round().max(1.0);
+        let inset = (4.0 * scale).round().max(2.0);
+        // Keep the close badge cleanly inside the card's upper-right corner so it
+        // never protrudes outside the card frame or collides with the floating bar.
+        let cx = (rect.right() - inset - half)
+            .max(rect.left() + half)
+            .clamp(half, (width as f32 - half).max(half));
+        let cy = (rect.top() + inset + half)
+            .min(rect.bottom() - half)
+            .clamp(half, (height as f32 - half).max(half));
         let left = (cx - half).round().clamp(0.0, (width - 1) as f32) as i32;
         let top = (cy - half).round().clamp(0.0, (height - 1) as f32) as i32;
         let right = (cx + half).round().clamp((left + 1) as f32, width as f32) as i32;
@@ -2190,6 +2198,7 @@ impl LabelLayout {
                 lines: &shaped.lines,
                 reveals: None,
                 pad_x: pad_x as f32,
+                pad_right: pad_x as f32,
                 pad_y: pad_y as f32,
                 box_w: width as f32,
                 box_h: height as f32,

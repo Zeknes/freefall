@@ -574,6 +574,9 @@ impl OpenAiCompat {
         let yaml_override: Option<&Path> = None;
 
         let endpoint = resolve_endpoint(config, yaml_override)?;
+        if let Some(key) = endpoint.api_key.as_deref() {
+            crate::auth::register_redaction_secret(key);
+        }
         let tools = available_tools(config, context);
 
         let req_required =
@@ -585,6 +588,10 @@ impl OpenAiCompat {
         let (status, body) = if matches!(status.as_u16(), 400 | 422) {
             let preview = String::from_utf8_lossy(&body).to_ascii_lowercase();
             if preview.contains("tool_choice") || preview.contains("required") {
+                crate::log_file::record(
+                    "PLANNER",
+                    &format!("OpenAI-compat HTTP {status} rejected tool_choice=required; retrying with auto"),
+                );
                 let req_auto =
                     build_request_body(config, context, &tools, current_jpeg, prev_jpeg, "auto")?;
                 self.send_once(&endpoint, &req_auto).await?
@@ -594,6 +601,16 @@ impl OpenAiCompat {
         } else {
             (status, body)
         };
+
+        crate::log_file::record(
+            "PLANNER",
+            &format!(
+                "OpenAI-compat HTTP status={} model={} bytes={}",
+                status,
+                config.model,
+                body.len()
+            ),
+        );
 
         if !status.is_success() {
             let snippet = String::from_utf8_lossy(&body);

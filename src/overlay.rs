@@ -916,6 +916,17 @@ mod linux {
             overlay.redraw(visible)?;
             overlay.queue.roundtrip(&mut overlay.state)?;
             ensure!(!overlay.state.closed, "Compositor rejected the overlay");
+            crate::log_file::record(
+                "OVERLAY",
+                &format!(
+                    "Opened Wayland overlay logical={}x{} scale_120={} visible={} target={:?}",
+                    overlay.state.dimensions.0,
+                    overlay.state.dimensions.1,
+                    overlay.state.scale_120,
+                    visible,
+                    overlay.target
+                ),
+            );
             Ok(overlay)
         }
 
@@ -1048,11 +1059,12 @@ mod linux {
             screen: Screen,
             mut requests: mpsc::Receiver<Request>,
             status_closed: &Notify,
+            ink_cleared: &Notify,
         ) -> Result<()> {
             // Keep the command queue across surfaces so every renderer clone follows switches
             // and transparently recovers after lockscreen/hotplug `Closed` events.
             loop {
-                match self.serve(&mut requests, status_closed).await? {
+                match self.serve(&mut requests, status_closed, ink_cleared).await? {
                     ServeExit::Shutdown => break,
                     ServeExit::Retarget(name, reply) => {
                         match Self::open(
@@ -1073,6 +1085,10 @@ mod linux {
                         }
                     }
                     ServeExit::Closed => {
+                        crate::log_file::record(
+                            "OVERLAY",
+                            "Wayland layer surface closed by compositor; waiting to recover",
+                        );
                         eprintln!(
                             "[OVERLAY] Wayland layer surface closed by compositor; waiting to recover"
                         );
@@ -1132,6 +1148,7 @@ mod linux {
                         match next.redraw(visible) {
                             Ok(()) => {
                                 *backoff = REOPEN_MIN_BACKOFF;
+                                crate::log_file::record("OVERLAY", "Wayland layer surface recovered");
                                 eprintln!("[OVERLAY] Wayland layer surface recovered");
                                 Some(Ok(next))
                             }
@@ -1274,6 +1291,7 @@ mod linux {
             &mut self,
             requests: &mut mpsc::Receiver<Request>,
             status_closed: &Notify,
+            ink_cleared: &Notify,
         ) -> Result<ServeExit> {
             let fd = self.conn.as_fd().try_clone_to_owned()?;
             // SAFETY: AsyncFd exclusively owns this duplicate for the entire registration.
@@ -1288,13 +1306,22 @@ mod linux {
                     match hit_close_region(&self.close_regions, pos) {
                         Some(CloseTarget::Status) => {
                             if self.ink.close_status() {
+                                crate::log_file::record("OVERLAY", "Closed status pill via overlay click");
                                 status_closed.notify_one();
                                 self.redraw_ink()?;
                             }
                         }
                         Some(CloseTarget::Card(target)) => {
                             if self.ink.dismiss(target) {
+                                let empty = self.ink.is_empty();
+                                crate::log_file::record(
+                                    "OVERLAY",
+                                    &format!("Dismissed reply card via close button (overlay_empty={empty})"),
+                                );
                                 self.redraw_ink()?;
+                                if empty {
+                                    ink_cleared.notify_one();
+                                }
                             }
                         }
                         None => {}

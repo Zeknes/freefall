@@ -399,6 +399,7 @@ pub enum SessionEvent {
     /// Desktop actions are waiting for the person at the computer.
     LocalInput(bool),
     OverlayVisible(bool),
+    OverlayHasInk(bool),
     MicLevel(f32),
     Cleared,
 }
@@ -708,6 +709,7 @@ fn command_summary(cmd: &Value) -> String {
 
 pub fn log(trace: &Trace, message: &str) {
     println!("{message}");
+    crate::log_file::record("SESSION", message);
     trace.record("ui", &json!({"message":message}));
 }
 
@@ -948,6 +950,7 @@ impl Session<'_> {
         let Some(reason) = reason else {
             return Ok(None);
         };
+        crate::log_file::record("ROLLOVER", &format!("Triggering rollover: {reason}"));
         let _ = self.event(protocol::text_event(ROLLOVER_HOLD)).await;
         backend.release_inputs().await?;
         let ledger = self.current_ledger_snapshot();
@@ -981,6 +984,7 @@ impl Session<'_> {
             } else {
                 "[LONG-CONTEXT] Injected periodic task anchor"
             };
+            crate::log_file::record("ANCHOR", &format!("{msg} len={}", text.len()));
             log(self.trace, msg);
             self.notify(SessionEvent::Log(msg.to_owned()));
         }
@@ -1211,6 +1215,8 @@ impl Session<'_> {
         let mut notified_stall = false;
         let mut last_fp_at: Option<Instant> = None;
         let mut last_fp_frame: Option<VideoFrame> = None;
+        let mut last_black_fp: Option<(VideoFrame, [u8; 64])> = None;
+        let mut black_detector = ledger::BlackFrameDetector::default();
         loop {
             let start = tokio::time::Instant::now();
             let target = capture.wait_target().await?;
@@ -1232,6 +1238,10 @@ impl Session<'_> {
                     *self.freshness.delivered.lock().unwrap() = None;
                     failures += 1;
                     let elapsed = outage_since.get_or_insert(start).elapsed();
+                    crate::log_file::record(
+                        "CAPTURE",
+                        &format!("Capture failed attempt={failures} elapsed={}s err={e:#}", elapsed.as_secs()),
+                    );
                     eprintln!("[CAPTURE] {e:#}");
                     if !ever_delivered {
                         if failures >= 3 {
@@ -1287,6 +1297,23 @@ impl Session<'_> {
             } else {
                 None
             };
+            let black_fp = if self.opts.mode != crate::options::Mode::Sandbox {
+                if let Some(fp) = fp {
+                    last_black_fp = Some((frame.clone(), fp));
+                    Some(fp)
+                } else if let Some((prev_frame, prev_fp)) = &last_black_fp
+                    && prev_frame.same_content(&frame)
+                {
+                    Some(*prev_fp)
+                } else if let Some(computed) = ledger::video_frame_fingerprint(&frame) {
+                    last_black_fp = Some((frame.clone(), computed));
+                    Some(computed)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let (completed, delivered) = oneshot::channel();
             let sample = self.planner.as_ref().and_then(|p| p.sample(&frame));
             permit.send(Packet::Frame(
@@ -1307,7 +1334,27 @@ impl Session<'_> {
                 ever_delivered = true;
                 if notified_stall {
                     notified_stall = false;
+                    crate::log_file::record("CAPTURE", "Screen capture recovered");
                     self.notify(SessionEvent::Log("Screen capture recovered".into()));
+                }
+                if let Some(bfp) = black_fp {
+                    match black_detector.observe(&bfp) {
+                        ledger::BlackFrameTransition::Alert { consecutive } => {
+                            let msg = format!(
+                                "[CAPTURE] WARNING: captured frames appear completely black ({consecutive} consecutive frames, max luma <= {}; check Niri block-out-from \"screen-capture\" on freefall-overlay or screen capture permissions)",
+                                ledger::BLACK_FRAME_LUMA_MAX
+                            );
+                            eprintln!("{msg}");
+                            crate::log_file::record("CAPTURE", &msg);
+                            self.notify(SessionEvent::Log(msg));
+                        }
+                        ledger::BlackFrameTransition::Recovered => {
+                            let msg = "[CAPTURE] Screen capture recovered from black frames";
+                            crate::log_file::record("CAPTURE", msg);
+                            self.notify(SessionEvent::Log(msg.to_owned()));
+                        }
+                        ledger::BlackFrameTransition::None => {}
+                    }
                 }
                 let now = Instant::now();
                 if let Some(fp) = fp {
@@ -1437,7 +1484,10 @@ impl Session<'_> {
                     self.notify(SessionEvent::Log(message.to_owned()));
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
-                "dc_open" => self.trace.record("channel", &json!({"state":"open"})),
+                "dc_open" => {
+                    crate::log_file::record("CHANNEL", "Data channel open");
+                    self.trace.record("channel", &json!({"state":"open"}));
+                }
                 "planner_setting"
                     if self.opts.ui && self.planner.is_some() && *self.ready.borrow() =>
                 {
@@ -1470,6 +1520,7 @@ impl Session<'_> {
                     }
                 }
                 "dc_closed" => {
+                    crate::log_file::record("CHANNEL", "Data channel closed");
                     self.trace.record("channel", &json!({"state":"closed"}));
                     self.disconnected("Data channel closed");
                     break;
@@ -1581,15 +1632,26 @@ impl Session<'_> {
                         marker_text(&raw.chars().take(500).collect::<String>())
                     );
                     if kind != "computer.commands" {
+                        crate::log_file::record(
+                            "SKYDIVE",
+                            &format!(
+                                "<- {} {}",
+                                marker_text(kind),
+                                marker_text(&raw.chars().take(240).collect::<String>())
+                            ),
+                        );
                         self.debug(format_args!("Received {}", marker_text(kind)));
                     }
                     let command = match kind {
                         "error" if !*self.ready.borrow() => {
-                            bail!("{}", protocol::startup_error(&event["error"]));
+                            let summary = protocol::startup_error(&event["error"]);
+                            crate::log_file::record("ERROR", &format!("Startup error: {summary}"));
+                            bail!("{summary}");
                         }
                         "error" => {
                             let summary = protocol::startup_error(&event["error"]);
                             let message = format!("Skydive error: {summary}");
+                            crate::log_file::record("ERROR", &message);
                             eprintln!("[SKYDIVE ERROR] {summary}");
                             self.notify(SessionEvent::Log(message));
                             continue;
@@ -2369,15 +2431,31 @@ impl Session<'_> {
                         };
                         results.push(ack_item);
                         if !is_wait || result.is_err() {
+                            let summary = command_summary(cmd);
+                            let elapsed_ms = began.elapsed().as_millis();
+                            match &result {
+                                Ok(_) => {
+                                    crate::log_file::record(
+                                        "CMD",
+                                        &format!("{summary} ok ({elapsed_ms} ms)"),
+                                    );
+                                }
+                                Err(err) => {
+                                    crate::log_file::record(
+                                        "CMD",
+                                        &format!("{summary} failed ({elapsed_ms} ms): {err:#}"),
+                                    );
+                                }
+                            }
                             self.debug(format_args!(
                                 "{} {} in {} ms",
-                                command_summary(cmd),
+                                summary,
                                 if result.is_ok() {
                                     "succeeded"
                                 } else {
                                     "failed"
                                 },
-                                began.elapsed().as_millis()
+                                elapsed_ms
                             ));
                         }
                         let reply_text = if reply {
@@ -2411,9 +2489,15 @@ impl Session<'_> {
                                 let short = kind.rsplit('.').next().unwrap_or_default();
                                 if short == "clear" {
                                     *self.last_ink_draw.lock().unwrap() = None;
+                                    if backend.screen.ink {
+                                        self.notify(SessionEvent::OverlayHasInk(false));
+                                    }
                                 } else if !is_clear_drawing(kind, cmd) {
                                     *self.last_ink_draw.lock().unwrap() =
                                         Some(tokio::time::Instant::now());
+                                    if backend.screen.ink {
+                                        self.notify(SessionEvent::OverlayHasInk(true));
+                                    }
                                 }
                             }
                         }
@@ -2677,6 +2761,12 @@ impl Session<'_> {
                     None => std::future::pending().await,
                 }
             };
+            let ink_cleared = async {
+                match &renderer {
+                    Some(renderer) => renderer.ink_cleared().await,
+                    None => std::future::pending().await,
+                }
+            };
             let command = tokio::select! {
                 command = commands.recv() => command,
                 () = status_closed => {
@@ -2684,6 +2774,11 @@ impl Session<'_> {
                         text: String::new(),
                         tone: Tone::Info,
                     });
+                    continue;
+                }
+                () = ink_cleared => {
+                    *self.last_ink_draw.lock().unwrap() = None;
+                    self.notify(SessionEvent::OverlayHasInk(false));
                     continue;
                 }
             };

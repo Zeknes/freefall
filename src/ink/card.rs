@@ -3,6 +3,9 @@ use super::*;
 const DESKTOP_WIDTH: i32 = 900;
 const DESKTOP_HEIGHT: i32 = 720;
 const MAX_COMPACT_WRAP: i32 = 540;
+/// Top clearance (in 720p video pixels) reserved below the floating control bar
+/// for desktop overlay reply cards with close buttons.
+const TOP_BAR_SAFE_MARGIN: f32 = 64.0;
 const CHARS_PER_SECOND: f64 = 90.0;
 const MAX_REVEAL: Duration = Duration::from_secs(2);
 
@@ -32,10 +35,18 @@ pub(super) struct Card {
     above: Vec<Rect>,
     erasers: Vec<Eraser>,
     is_reply: bool,
+    close_button: bool,
 }
 
 impl Card {
-    fn new(anchor: Point, size: f32, padding: f32, color: Color, area: TextArea) -> Self {
+    fn new(
+        anchor: Point,
+        size: f32,
+        padding: f32,
+        color: Color,
+        area: TextArea,
+        close_button: bool,
+    ) -> Self {
         Self {
             anchor,
             last_input_y: anchor.1,
@@ -50,6 +61,7 @@ impl Card {
             above: Vec::new(),
             erasers: Vec::new(),
             is_reply: true,
+            close_button,
         }
     }
 
@@ -68,7 +80,7 @@ impl Card {
         // the whole card (including shadow) in the box in video coordinates.
         let width = (area.width() / scale).min(480.) as i32;
         let height = (area.height() / scale) as i32;
-        let mut card = Self::new((0., 0.), 17., 0.5, color, (0, 0, width, height));
+        let mut card = Self::new((0., 0.), 17., 0.5, color, (0, 0, width, height), false);
         card.is_reply = false;
         card.shape(text.trim(), false)?;
         // Leave prose and anything that would shrink below 12 desktop
@@ -91,6 +103,14 @@ impl Card {
         (self.size * 0.76).round()
     }
 
+    fn pad_right(&self) -> f32 {
+        if self.close_button && self.is_reply {
+            self.pad_x() + (self.size * 1.15).max(16.0).round()
+        } else {
+            self.pad_x()
+        }
+    }
+
     fn line_height(&self) -> f32 {
         (self.size * 1.36).ceil().max(self.size + 1.0)
     }
@@ -100,7 +120,15 @@ impl Card {
     }
 
     fn total_width(&self) -> f32 {
-        self.width + 2.0 * self.pad_x()
+        self.width + self.pad_x() + self.pad_right()
+    }
+
+    fn top_clearance(&self, area_h: f32) -> f32 {
+        if self.close_button && self.is_reply && area_h >= 360.0 {
+            TOP_BAR_SAFE_MARGIN
+        } else {
+            0.0
+        }
     }
 
     fn place(&mut self) {
@@ -108,18 +136,21 @@ impl Card {
         let (left, top, w, h) = (left as f32, top as f32, w as f32, h as f32);
         let width = self.total_width();
         let height = self.height() + shadow_depth(self.size);
+        let min_y = self.top_clearance(h);
+        let usable_h = (h - min_y).max(20.0);
         let room = if self.lines.len() == 1 {
-            (h - (self.anchor.1 as f32 - top)).max(20.0).min(h)
+            let anchor_y = (self.anchor.1 as f32 - top).max(min_y);
+            (h - anchor_y).max(20.0).min(usable_h)
         } else {
-            h
+            usable_h
         };
         let scale = 1.0_f32.min(room / height).min(w / width);
         let x = (self.anchor.0.round() as f32 - left - self.pad_x() * scale)
             .min(w - width * scale)
             .max(0.0);
+        let max_y = (h - height * scale).max(0.0);
         let y = (self.anchor.1.round() as f32 - top)
-            .min(h - height * scale)
-            .max(0.0);
+            .clamp(min_y.min(max_y), max_y);
         self.placement = Transform::from_translate(left + x, top + y).pre_scale(scale, scale);
     }
 
@@ -178,7 +209,7 @@ impl Card {
 
     fn shape(&mut self, text: &str, animate: bool) -> Result<()> {
         let (_, _, w, h) = self.area;
-        let available = (w - 2 * self.pad_x() as i32).max(1);
+        let available = (w - self.pad_x() as i32 - self.pad_right() as i32).max(1);
         let compact_wrap = if w >= DESKTOP_WIDTH {
             available
                 .min((w as f32 * 0.42) as i32)
@@ -358,6 +389,7 @@ impl Card {
                 lines: &self.lines,
                 reveals: (!reveals.is_empty()).then_some(reveals.as_slice()),
                 pad_x: self.pad_x(),
+                pad_right: self.pad_right(),
                 pad_y: self.pad_y,
                 box_w: width,
                 box_h: height,
@@ -487,7 +519,14 @@ impl Ink {
         let size = (size as f32)
             .min(self.width.min(self.height) as f32 / 2.0)
             .max(1.0);
-        let mut new = Card::new(anchor, size, padding, color, self.text_area(anchor));
+        let mut new = Card::new(
+            anchor,
+            size,
+            padding,
+            color,
+            self.text_area(anchor),
+            self.card_close,
+        );
         new.shape(text, now.is_some())?;
         if self.can_stack
             && let Some(InkItem::Card(card)) = self.items.last_mut()

@@ -1114,7 +1114,7 @@ mod niri_overlay_probe {
     use super::{ProbeCheck, ProbeSeverity};
 
     const MAX_INCLUDE_DEPTH: usize = 16;
-    const MISSING_RULE_HINT: &str = r#"warn (add layer-rule { match namespace="^freefall-overlay$"; block-out-from "screen-capture"; } to ~/.config/niri/config.kdl)"#;
+    const BLOCKED_RULE_WARNING: &str = r#"warn (remove block-out-from "screen-capture" on fullscreen freefall-overlay; Niri blacks out screen capture!)"#;
 
     struct KdlCursor<'a> {
         src: &'a str,
@@ -1543,11 +1543,15 @@ mod niri_overlay_probe {
         if blocked {
             ProbeCheck::new(
                 "niri-overlay-capture",
-                "ok (blocked from screen-capture)",
-                ProbeSeverity::Ok,
+                BLOCKED_RULE_WARNING,
+                ProbeSeverity::Warn,
             )
         } else {
-            ProbeCheck::new("niri-overlay-capture", MISSING_RULE_HINT, ProbeSeverity::Warn)
+            ProbeCheck::new(
+                "niri-overlay-capture",
+                "ok (capture unblocked)",
+                ProbeSeverity::Ok,
+            )
         }
     }
 
@@ -1591,6 +1595,13 @@ pub(crate) async fn probe_report_for(
         format!("{}/{}", env::consts::OS, env::consts::ARCH),
         ProbeSeverity::Info,
     )];
+    if let Some(log_dir) = crate::log_file::log_dir() {
+        sys_checks.push(ProbeCheck::new(
+            "log_dir",
+            crate::config::display_path(&log_dir),
+            ProbeSeverity::Info,
+        ));
+    }
 
     #[cfg(not(windows))]
     let compositor = {
@@ -1973,6 +1984,21 @@ pub async fn probe() -> Result<()> {
     probe_for(&auth::Accounts::load(None, false)?).await
 }
 
+/// Concise human-readable description of the active display environment for startup logs.
+pub fn current_display_mode() -> String {
+    #[cfg(not(windows))]
+    {
+        let xdg_session_type = env::var("XDG_SESSION_TYPE").ok().filter(|v| !v.is_empty());
+        let display = env::var("DISPLAY").ok().filter(|v| !v.is_empty());
+        let info = crate::backend::capture::display_info();
+        display_mode_for(info.compositor, xdg_session_type.as_deref(), display.is_some())
+    }
+    #[cfg(windows)]
+    {
+        "Windows".to_owned()
+    }
+}
+
 pub async fn probe_for(accounts: &auth::Accounts) -> Result<()> {
     let report = probe_report_for(None, Some(accounts)).await;
     print!("{}", report.format_text());
@@ -2136,6 +2162,22 @@ pub(crate) async fn signal_with_planner(
             session["state_snapshot"]["revision"], session["history"]["resume"]
         );
     }
+    let context_len = session["context"]
+        .as_str()
+        .map_or(0, str::len);
+    crate::log_file::record(
+        "SKYDIVE",
+        &format!(
+            "Signaling WebRTC offer mode={:?} transport={:?} screen={}x{} ink={} context_len={} task_memory={}",
+            opts.mode,
+            opts.transport(),
+            screen.width,
+            screen.height,
+            screen.ink,
+            context_len,
+            opts.task_memory_enabled()
+        ),
+    );
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
     let reply = http
         .post("https://chatgpt.com/realtime/sd")
@@ -2143,14 +2185,18 @@ pub(crate) async fn signal_with_planner(
         .send()
         .await
         .map_err(|e| {
-            anyhow!(
+            let msg = format!(
                 "Submitting the WebRTC offer: {}",
                 creds.redact(&e.to_string())
-            )
+            );
+            crate::log_file::record("SKYDIVE", &format!("Offer request error: {msg}"));
+            anyhow!(msg)
         })?;
     let status = reply.status();
     if !status.is_success() {
-        return Ok((status, offer_failure(&creds, reply).await));
+        let detail = offer_failure(&creds, reply).await;
+        crate::log_file::record("SKYDIVE", &format!("Offer rejected status={status}: {detail}"));
+        return Ok((status, detail));
     }
     let body: Value = reply
         .json()
@@ -2161,6 +2207,7 @@ pub(crate) async fn signal_with_planner(
         .context("Missing SDP answer")?;
     let media = directions(sdp);
     println!("[RTC] Server directions {media}");
+    crate::log_file::record("RTC", &format!("Offer accepted status={status} media={media}"));
     trace.record("media", &media);
     if let Some(planner) = planner {
         let _ = planner.set(http);
@@ -3490,7 +3537,7 @@ mod tests {
     fn niri_overlay_capture_probe_checks_direct_missing_and_included_rules() -> Result<()> {
         let dir = tempfile::tempdir()?;
 
-        // 1. Direct matching rule in config.kdl -> Ok
+        // 1. Direct matching rule in config.kdl -> Warn (Niri blacks out fullscreen screen capture)
         let direct = dir.path().join("direct.kdl");
         std::fs::write(
             &direct,
@@ -3501,12 +3548,15 @@ layer-rule {
 }
 "#,
         )?;
-        let ok_check = niri_overlay_probe::check_at(Some(&direct));
-        assert_eq!(ok_check.key, "niri-overlay-capture");
-        assert_eq!(ok_check.severity, ProbeSeverity::Ok);
-        assert_eq!(ok_check.value, "ok (blocked from screen-capture)");
+        let warn_check = niri_overlay_probe::check_at(Some(&direct));
+        assert_eq!(warn_check.key, "niri-overlay-capture");
+        assert_eq!(warn_check.severity, ProbeSeverity::Warn);
+        assert_eq!(
+            warn_check.value,
+            r#"warn (remove block-out-from "screen-capture" on fullscreen freefall-overlay; Niri blacks out screen capture!)"#
+        );
 
-        // 2. Missing / commented-out / wrong block-out-from rule -> Warn with config hint
+        // 2. Missing / commented-out / wrong block-out-from rule -> Ok (capture unblocked)
         let missing = dir.path().join("missing.kdl");
         std::fs::write(
             &missing,
@@ -3526,21 +3576,16 @@ layer-rule {
 }
 "#,
         )?;
-        let warn_check = niri_overlay_probe::check_at(Some(&missing));
-        assert_eq!(warn_check.severity, ProbeSeverity::Warn);
-        assert!(
-            warn_check.value.contains(
-                r#"add layer-rule { match namespace="^freefall-overlay$"; block-out-from "screen-capture"; } to ~/.config/niri/config.kdl"#
-            ),
-            "unexpected warn message: {}",
-            warn_check.value
-        );
+        let ok_check = niri_overlay_probe::check_at(Some(&missing));
+        assert_eq!(ok_check.severity, ProbeSeverity::Ok);
+        assert_eq!(ok_check.value, "ok (capture unblocked)");
 
-        // Non-existent config file also warns cleanly without erroring.
+        // Non-existent config file also reports Ok cleanly without erroring.
         let nonexistent = niri_overlay_probe::check_at(Some(&dir.path().join("absent.kdl")));
-        assert_eq!(nonexistent.severity, ProbeSeverity::Warn);
+        assert_eq!(nonexistent.severity, ProbeSeverity::Ok);
+        assert_eq!(nonexistent.value, "ok (capture unblocked)");
 
-        // 3. Included recursively via `include` (with cycle guard) -> Ok
+        // 3. Included recursively via `include` (with cycle guard) -> Warn
         let sub_dir = dir.path().join("conf.d");
         std::fs::create_dir_all(&sub_dir)?;
         let root_cfg = dir.path().join("config.kdl");
@@ -3556,8 +3601,12 @@ layer-rule {
             "layer-rule { match namespace=r#\"^freefall-overlay$\"#; block-out-from \"screen-capture\"; }\n",
         )?;
         let inc_check = niri_overlay_probe::check_at(Some(&root_cfg));
-        assert_eq!(inc_check.severity, ProbeSeverity::Ok);
-        assert_eq!(inc_check.value, "ok (blocked from screen-capture)");
+        assert_eq!(inc_check.severity, ProbeSeverity::Warn);
+        assert!(
+            inc_check.value.contains("remove block-out-from"),
+            "unexpected warn message: {}",
+            inc_check.value
+        );
         Ok(())
     }
 }

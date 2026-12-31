@@ -688,13 +688,26 @@ impl Planner {
         }
         let mut rotated_notice = false;
         let mut fallback_log: Option<&'static str> = None;
-        let (context, exchange, reports, blocking_reports, config, resolved, prev_jpeg) = {
+        let (context, exchange, reports, blocking_reports, config, resolved, prev_jpeg, trigger_reason) = {
             let mut state_guard = self.state.lock().unwrap();
             let state = &mut *state_guard;
             // The interval may have been lengthened while waiting for this frame.
             if last_review.is_some_and(|last| state.review_at(last) > Instant::now()) {
                 return Ok(());
             }
+            let trigger_reason = if last_review.is_none() {
+                "initial"
+            } else if state.urgent {
+                "urgent"
+            } else if state.task.as_ref().is_some_and(|t| t.progress.blocking_reports > 0) {
+                "blocking_report"
+            } else if state.task.as_ref().is_some_and(|t| t.progress.new_reports > 0) {
+                "report"
+            } else if state.quiet_from().is_some() {
+                "quiet"
+            } else {
+                "interval"
+            };
             let (resolved, fallback) = resolve_provider(&state.config);
             if let Some(msg) = fallback
                 && !state.fallback_logged
@@ -750,6 +763,7 @@ impl Planner {
                 state.config.clone(),
                 resolved,
                 state.prev_review_jpeg.clone(),
+                trigger_reason,
             )
         };
         if let Some(msg) = fallback_log {
@@ -758,6 +772,15 @@ impl Planner {
         if rotated_notice {
             session.planner_log("Rotated local Codex thread with full task ledger handoff.");
         }
+        crate::log_file::record(
+            "PLANNER",
+            &format!(
+                "Review started trigger={trigger_reason} provider={} model={} mode={:?} reports={reports} blocking={blocking_reports}",
+                resolved.label(),
+                config.model,
+                config.mode
+            ),
+        );
         let started = Instant::now();
         *last_review = Some(started);
         let stateless_timeout = Duration::from_secs(config.timeout_seconds);
@@ -768,7 +791,7 @@ impl Planner {
                 config.timeout_seconds
             },
         );
-        let call = match resolved {
+        let call_res = match resolved {
             ResolvedProvider::OpenAiCompat => {
                 timeout(
                     stateless_timeout,
@@ -793,7 +816,21 @@ impl Planner {
                 .await
             }
         }
-        .context("Planner timed out")??;
+        .context("Planner timed out");
+        let call = match call_res.and_then(|inner| inner) {
+            Ok(call) => call,
+            Err(err) => {
+                crate::log_file::record(
+                    "PLANNER",
+                    &format!(
+                        "Review failed trigger={trigger_reason} provider={} elapsed_ms={} err={err:#}",
+                        resolved.label(),
+                        started.elapsed().as_millis()
+                    ),
+                );
+                return Err(err);
+            }
+        };
         let permit = session.outgoing.reserve().await.context("Peer closed")?;
         if session.freshness.fresh_epoch() != Some(epoch) {
             return Ok(());
@@ -814,6 +851,10 @@ impl Planner {
             "directive_number":context["task"]["progress"]["directive_number"],
             "input_idle_seconds":context["input_idle_seconds"],
         });
+        let tool_name = call.tool;
+        let call_text_preview: String = call.text.chars().take(160).collect();
+        let queue_len = call.queue.len();
+        let has_ledger_patch = call.ledger_patch.is_some();
         let waiting = call.tool == Tool::WaitForUpdate;
         let finished = call.tool == Tool::FinishTask;
         let outcome = self.apply(call, reports, blocking_reports)?;
@@ -823,6 +864,15 @@ impl Planner {
         if let Some(reason) = outcome.discarded_reason {
             review["discarded_reason"] = json!(reason);
         }
+        crate::log_file::record(
+            "PLANNER",
+            &format!(
+                "Review completed trigger={trigger_reason} provider={} elapsed_ms={} tool={tool_name:?} applied={applied} queue_len={queue_len} ledger_patch={has_ledger_patch} discarded={:?} text=\"{call_text_preview}\"",
+                resolved.label(),
+                started.elapsed().as_millis(),
+                outcome.discarded_reason,
+            ),
+        );
         session.trace.record("planner", &review);
         if outcome.release {
             self.release.notify_one();
