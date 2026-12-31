@@ -792,6 +792,13 @@ impl Options {
         !self.overlay()
     }
 
+    pub fn ink_ttl(&self) -> Option<Duration> {
+        self.loaded_config
+            .ink_ttl_seconds
+            .filter(|&seconds| seconds > 0)
+            .map(Duration::from_secs)
+    }
+
     pub fn ask_approval(&self) -> bool {
         self.ask_approval || self.loaded_config.ask_approval.unwrap_or(false)
     }
@@ -1191,6 +1198,9 @@ impl Options {
         }
         self.planner_config().validate()?;
         self.resolved_long_context().validate()?;
+        if let Some(seconds) = self.loaded_config.ink_ttl_seconds {
+            ensure!(seconds <= 3600, "Use ink_ttl_seconds between 0 and 3600");
+        }
         if self.print_planner_prompt {
             return Ok(());
         }
@@ -2548,6 +2558,7 @@ argv = ["uname", "-sm"]
             mic_device: Some("config-mic".into()),
             system_audio: Some(false),
             overlay: Some(true),
+            ink_ttl_seconds: Some(30),
             ask_approval: Some(false),
             monitors: Some(Monitors::Focused),
             typewriter: Some(true),
@@ -2650,6 +2661,7 @@ argv = ["uname", "-sm"]
         assert_eq!(plain.mic_device().as_deref(), Some("config-mic"));
         assert_eq!(plain.speaker_device().as_deref(), Some("config-speaker"));
         assert!(plain.overlay());
+        assert_eq!(plain.ink_ttl(), Some(Duration::from_secs(30)));
         assert!(plain.share_hyprland_bindings());
         assert_eq!(plain.portal_input(), PortalInputMode::Dbus);
         assert_eq!(plain.reasoning_effort(), "low");
@@ -3002,6 +3014,37 @@ argv = ["uname", "-sm"]
                 "--print-planner-prompt should conflict with {flag}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ink_ttl_respects_zero_none_and_bounds() -> Result<()> {
+        let mut opts = Options::parse_from(["freefall"]);
+        assert_eq!(opts.ink_ttl(), None);
+
+        opts.apply_config(&ConfigFile {
+            ink_ttl_seconds: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(opts.ink_ttl(), None);
+        opts.validate()?;
+
+        opts.apply_config(&ConfigFile {
+            ink_ttl_seconds: Some(45),
+            ..Default::default()
+        });
+        assert_eq!(opts.ink_ttl(), Some(Duration::from_secs(45)));
+        opts.validate()?;
+
+        opts.apply_config(&ConfigFile {
+            ink_ttl_seconds: Some(3600),
+            ..Default::default()
+        });
+        assert_eq!(opts.ink_ttl(), Some(Duration::from_secs(3600)));
+        opts.validate()?;
+
+        opts.loaded_config.ink_ttl_seconds = Some(3601);
+        assert!(opts.validate().is_err());
         Ok(())
     }
 }

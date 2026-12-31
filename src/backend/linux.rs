@@ -273,6 +273,29 @@ enum X11Action {
     Release,
 }
 
+const OVERLAY_REOPEN_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct ReopenThrottle {
+    last_attempt: Option<Instant>,
+}
+
+impl ReopenThrottle {
+    fn allow(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_attempt
+            && now.saturating_duration_since(prev) < OVERLAY_REOPEN_COOLDOWN
+        {
+            return false;
+        }
+        self.last_attempt = Some(now);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.last_attempt = None;
+    }
+}
+
 pub struct Linux {
     monitor: Arc<Monitor>,
     capture: watch::Sender<Option<DisplayTarget>>,
@@ -291,6 +314,7 @@ pub struct Linux {
     niri_bindings: HashMap<(u32, String), bindings::NiriBindAction>,
     legacy_dispatch: bool,
     typewriter: bool,
+    overlay_reopen: ReopenThrottle,
     buttons: BTreeSet<String>,
     held_keys: BTreeSet<u32>,
     pub(super) modifiers: Vec<String>,
@@ -329,6 +353,7 @@ impl Linux {
             niri_bindings,
             legacy_dispatch: false,
             typewriter,
+            overlay_reopen: ReopenThrottle::default(),
             buttons: BTreeSet::new(),
             held_keys: BTreeSet::new(),
             modifiers: vec![],
@@ -546,12 +571,63 @@ impl Linux {
         Ok(())
     }
 
+    async fn reopen_wayland_overlay(&mut self, overlay: &mut Renderer) -> Result<()> {
+        ensure!(
+            self.overlay_reopen.allow(Instant::now()),
+            "Wayland overlay reopen throttled after recent failure"
+        );
+        let reopened = {
+            #[cfg(target_os = "linux")]
+            if !self.monitor.outputs.is_empty() {
+                Renderer::wayland_outputs(
+                    self.monitor.screen,
+                    self.monitor.views(),
+                    self.typewriter,
+                )
+                .await
+            } else {
+                let target = if let Some(name) = &self.monitor.output {
+                    Some(crate::overlay::OutputTarget::Name(name.clone()))
+                } else {
+                    self.monitor.logical_rect.map(|(x, y, width, height)| {
+                        crate::overlay::OutputTarget::Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        }
+                    })
+                };
+                Renderer::wayland(self.monitor.screen, target, self.typewriter).await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let target = self
+                    .monitor
+                    .output
+                    .clone()
+                    .map(crate::overlay::OutputTarget::Name);
+                Renderer::wayland(self.monitor.screen, target, self.typewriter).await
+            }
+        }?;
+        self.overlay_reopen.reset();
+        *overlay = reopened;
+        Ok(())
+    }
+
     pub(super) async fn restore_display(&mut self, renderer: &mut Option<Renderer>) -> Result<()> {
         if !self.requires_virtual_input() && !self.buttons.is_empty() {
             self.release_buttons().await?;
             self.hyprland_input = HyprlandInput::Undecided;
         }
         if !self.niri() {
+            if self.monitor.compositor.is_wayland()
+                && !self.gnome()
+                && let Some(overlay) = renderer
+                && overlay.is_closed()
+            {
+                self.reopen_wayland_overlay(overlay).await?;
+            }
             return Ok(());
         }
         self.stop_devices().await?;
@@ -576,19 +652,22 @@ impl Linux {
             next.screen = self.monitor.screen;
             self.pin(next);
         }
-        let next = &self.monitor;
         if let Some(overlay) = renderer {
             if overlay.is_closed() {
-                *overlay = Renderer::wayland(
-                    next.screen,
-                    next.output.clone().map(crate::overlay::OutputTarget::Name),
-                    self.typewriter,
-                )
-                .await?;
+                self.reopen_wayland_overlay(overlay).await?;
             } else {
-                overlay
-                    .retarget(next.output.as_deref().context("Missing Niri output name")?)
-                    .await?;
+                let output = self
+                    .monitor
+                    .output
+                    .clone()
+                    .context("Missing Niri output name")?;
+                if let Err(err) = overlay.retarget(&output).await {
+                    if overlay.is_closed() {
+                        self.reopen_wayland_overlay(overlay).await?;
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
         }
         self.publish()
@@ -2751,6 +2830,39 @@ mod tests {
         assert!(x11.modifiers.is_empty());
         assert!(x11.buttons.is_empty());
         assert!(x11.pending_enigo_keys.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_reopen_throttle_blocks_rapid_retries_and_resets_after_cooldown() {
+        let mut throttle = ReopenThrottle::default();
+        let t0 = Instant::now();
+        assert!(throttle.allow(t0));
+        assert!(!throttle.allow(t0 + Duration::from_millis(500)));
+        assert!(throttle.allow(t0 + OVERLAY_REOPEN_COOLDOWN));
+        assert!(!throttle.allow(t0 + OVERLAY_REOPEN_COOLDOWN + Duration::from_millis(100)));
+        throttle.reset();
+        assert!(throttle.allow(t0 + OVERLAY_REOPEN_COOLDOWN + Duration::from_millis(100)));
+    }
+
+    #[tokio::test]
+    async fn restore_display_attempts_overlay_reopen_for_closed_wayland_renderer_and_throttles()
+    -> Result<()> {
+        let (mut linux, _) = Linux::new(Monitor::default_for(Compositor::Hyprland), None, false);
+        let (closed, requests) = Renderer::channel();
+        drop(requests);
+        assert!(closed.is_closed());
+        let mut renderer = Some(closed);
+
+        // First attempt invokes reopen (which fails cleanly if no matching Wayland layer is up,
+        // or succeeds if one is); if it fails, an immediate retry must be throttled.
+        if linux.restore_display(&mut renderer).await.is_err() {
+            let throttled = linux.restore_display(&mut renderer).await.unwrap_err();
+            assert!(
+                throttled.to_string().contains("throttled"),
+                "expected throttled reopen error, got: {throttled:#}"
+            );
+        }
         Ok(())
     }
 }

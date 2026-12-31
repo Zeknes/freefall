@@ -6,6 +6,9 @@ use super::{math::Segment, *};
 const SLOT: char = '□';
 const LRM: char = '\u{200e}';
 const RLM: char = '\u{200f}';
+const ATTACHED_PUNCTUATION: &[char] = &[
+    '.', ',', ';', ':', '。', '，', '；', '：', '！', '？', '、', '》', '」', '』', '】', '）',
+];
 
 pub(super) struct Slot {
     pub(super) at: usize,
@@ -107,7 +110,7 @@ fn replace_math(source: &str) -> (String, Vec<(usize, Formula, bool)>) {
         match segment {
             Segment::Text(mut part) => {
                 if after_display {
-                    let rest = part.trim_start_matches(['.', ',', ';', ':']);
+                    let rest = part.trim_start_matches(ATTACHED_PUNCTUATION);
                     text.push_str(&part[..part.len() - rest.len()]);
                     part = rest.trim_start_matches([' ', '\t']);
                     if !part.is_empty() && !part.starts_with(['\n', '\r']) {

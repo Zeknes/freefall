@@ -18,7 +18,7 @@ use tiny_skia::{
 };
 
 mod card;
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) mod dismiss;
 mod math;
 mod paragraph;
@@ -44,10 +44,86 @@ pub(crate) fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
     f(&mut text_engine().lock().unwrap().font_system)
 }
 
+/// Swash rasterizes COLRv0 (`numBaseGlyphRecords > 0`), color bitmaps (`CBDT`/`sbix`),
+/// and standard outlines. A COLRv1-only face with no base records, no bitmap tables, and
+/// no monochrome glyph outlines claims emoji codepoints while drawing blank pixels,
+/// blocking fallback to outline emoji faces such as `Noto Emoji`.
+fn is_unrenderable_colrv1_face(data: &[u8], index: u32) -> bool {
+    let Ok(raw) = ttf_parser::RawFace::parse(data, index) else {
+        return false;
+    };
+    let Some(colr) = raw.table(ttf_parser::Tag::from_bytes(b"COLR")) else {
+        return false;
+    };
+    if colr.len() < 4 {
+        return false;
+    }
+    let version = u16::from_be_bytes([colr[0], colr[1]]);
+    let num_base_glyph_records = u16::from_be_bytes([colr[2], colr[3]]);
+    if version != 1 || num_base_glyph_records != 0 {
+        return false;
+    }
+    if raw.table(ttf_parser::Tag::from_bytes(b"CBDT")).is_some()
+        || raw.table(ttf_parser::Tag::from_bytes(b"sbix")).is_some()
+    {
+        return false;
+    }
+    let Ok(face) = ttf_parser::Face::parse(data, index) else {
+        return true;
+    };
+    let Some(cmap) = face.tables().cmap else {
+        return true;
+    };
+    let mut checked = 0usize;
+    let mut has_outline = false;
+    for subtable in cmap.subtables {
+        if !subtable.is_unicode() {
+            continue;
+        }
+        subtable.codepoints(|cp| {
+            if has_outline || checked >= 64 {
+                return;
+            }
+            let Some(ch) = char::from_u32(cp) else {
+                return;
+            };
+            if ch.is_control() || ch.is_whitespace() {
+                return;
+            }
+            if let Some(gid) = subtable.glyph_index(cp) {
+                checked += 1;
+                if face.glyph_bounding_box(gid).is_some() {
+                    has_outline = true;
+                }
+            }
+        });
+        if has_outline || checked >= 64 {
+            break;
+        }
+    }
+    !has_outline
+}
+
+fn prune_unsupported_color_faces(db: &mut cosmic_text::fontdb::Database) {
+    let unsupported: Vec<_> = db
+        .faces()
+        .filter_map(|face| {
+            let remove = db
+                .with_face_data(face.id, is_unrenderable_colrv1_face)
+                .unwrap_or(false);
+            remove.then_some(face.id)
+        })
+        .collect();
+    for id in unsupported {
+        db.remove_face(id);
+    }
+}
+
 fn text_engine() -> &'static Mutex<TextEngine> {
     static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let mut font_system = FontSystem::new();
+        prune_unsupported_color_faces(font_system.db_mut());
         let has_sans = font_system
             .db()
             .query(&cosmic_text::fontdb::Query {
@@ -179,9 +255,11 @@ struct TextStyle {
     math: bool,
 }
 
-/// Labels and replies drawn as ink.
+/// Labels and replies drawn as ink. Use `Weight::NORMAL` (400) so static Regular
+/// faces match directly and Variable Fonts (such as `Noto Sans CJK VF`, whose default
+/// `fvar` weight is Thin/100) instantiate at regular weight rather than Thin.
 const INK_TEXT: TextStyle = TextStyle {
-    weight: Weight::MEDIUM,
+    weight: Weight::NORMAL,
     spacing: 1.36,
     math: true,
 };
@@ -225,7 +303,7 @@ impl TextBlock {
             size,
             max_width,
             TextStyle {
-                weight: Weight::MEDIUM,
+                weight: Weight::NORMAL,
                 spacing: 1.25,
                 math: is_reply,
             },
@@ -262,6 +340,8 @@ impl TextBlock {
 }
 
 fn shape_buffer(paragraphs: &[Paragraph], metrics: Metrics, width: f32, weight: Weight) -> Buffer {
+    // Keep Variable Fonts (like Noto Sans CJK VF) at or above regular weight (400).
+    let weight = Weight(weight.0.max(Weight::NORMAL.0));
     let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
     let mut engine = text_engine().lock().unwrap();
     let mut buffer = Buffer::new(&mut engine.font_system, metrics);
@@ -960,10 +1040,17 @@ pub struct Ink {
     shapes: Vec<Value>,
     status: Option<(String, Tone)>,
     status_close: bool,
+    card_close: bool,
+    display_scale: f32,
 }
 
-/// Space for the close button at the right end of an error status.
-const STATUS_CLOSE: i32 = 30;
+/// Logical space for the close button at the right end of an error status.
+const STATUS_CLOSE: f32 = 30.0;
+/// Logical top offset for the status pill so it clears the top-centered floating Bar.
+const STATUS_TOP: f32 = 76.0;
+/// Legacy X11 composite top offset (X11 draws status via `paint_with_status`).
+#[cfg(target_os = "linux")]
+const X11_STATUS_TOP: f32 = 22.0;
 
 struct StatusPill {
     block: TextBlock,
@@ -971,6 +1058,8 @@ struct StatusPill {
     y: f32,
     width: f32,
     height: f32,
+    pad_x: f32,
+    pad_y: f32,
 }
 
 /// The part of the video an overlay surface shows, in video pixels.
@@ -1046,6 +1135,8 @@ impl Ink {
             shapes: vec![],
             status: None,
             status_close: false,
+            card_close: false,
+            display_scale: 1.0,
         }
     }
 
@@ -1077,9 +1168,13 @@ impl Ink {
         let typewriter = self.typewriter;
         let text_areas = std::mem::take(&mut self.text_areas);
         let status_close = self.status_close;
+        let card_close = self.card_close;
+        let display_scale = self.display_scale;
         *self = Self::with_typewriter(self.width as u32, self.height as u32, typewriter);
         self.text_areas = text_areas;
         self.status_close = status_close;
+        self.card_close = card_close;
+        self.display_scale = display_scale;
     }
 
     /// Keep each text card inside the view its anchor falls in. Without views, cards
@@ -1136,6 +1231,24 @@ impl Ink {
         self.status_close = true;
     }
 
+    /// Draw a per-card close button on `text1` reply cards, for surfaces that support
+    /// selective input regions (such as Wayland layer-shell overlays).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn enable_card_close(&mut self) {
+        self.card_close = true;
+    }
+
+    /// Set the surface display scale factor (>= 1.0) so HUD chrome (status pill and card
+    /// close buttons) scales proportionally in physical buffer pixels on HiDPI outputs.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn set_display_scale(&mut self, scale: f32) {
+        self.display_scale = if scale.is_finite() {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
+    }
+
     fn status_closable(&self) -> bool {
         self.status_close && matches!(self.status, Some((_, Tone::Error)))
     }
@@ -1149,7 +1262,7 @@ impl Ink {
         closable
     }
 
-    /// The close button's x, y, width and height on a surface `width` pixels wide.
+    /// The close button's x, y, width and height on a surface `width` buffer pixels wide.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn status_close_area(
         &self,
@@ -1159,8 +1272,9 @@ impl Ink {
         if !self.status_closable() || view.is_some_and(|view| !view.status) {
             return Ok(None);
         }
-        Ok(self.status_pill(0, 0, width)?.map(|pill| {
-            let side = STATUS_CLOSE + 22;
+        let scale = self.display_scale;
+        Ok(self.status_pill(0, 0, width, STATUS_TOP)?.map(|pill| {
+            let side = (STATUS_CLOSE * scale).round() as i32 + (22.0 * scale).round() as i32;
             (
                 (pill.x + pill.width).round() as i32 - side,
                 pill.y.round() as i32,
@@ -1168,6 +1282,31 @@ impl Ink {
                 pill.height.round() as i32,
             )
         }))
+    }
+
+    fn card_close_area(
+        &self,
+        card: &Card,
+        transform: Transform,
+        width: i32,
+        height: i32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if !self.card_close || !card.is_reply() || width <= 0 || height <= 0 {
+            return None;
+        }
+        let canvas = Rect::from_xywh(0.0, 0.0, width as f32, height as f32)?;
+        let rect = card.background_rect().transform(transform)?;
+        rect.intersect(&canvas)?;
+        let scale = self.display_scale;
+        let half = (12.0 * scale).round().max(1.0);
+        let inset = 4.0 * scale;
+        let cx = (rect.right() - inset).clamp(half, (width as f32 - half).max(half));
+        let cy = (rect.top() + inset).clamp(half, (height as f32 - half).max(half));
+        let left = (cx - half).round().clamp(0.0, (width - 1) as f32) as i32;
+        let top = (cy - half).round().clamp(0.0, (height - 1) as f32) as i32;
+        let right = (cx + half).round().clamp((left + 1) as f32, width as f32) as i32;
+        let bottom = (cy + half).round().clamp((top + 1) as f32, height as f32) as i32;
+        Some((left, top, right - left, bottom - top))
     }
 
     pub fn apply(&mut self, cmd: &Value) -> Result<bool> {
@@ -1565,6 +1704,12 @@ impl Ink {
         }
         for item in &self.items {
             item.paint(pixmap, scale, self.width, self.height, now)?;
+            if self.card_close
+                && let InkItem::Card(card) = item
+                && let Some(area) = self.card_close_area(card, scale, width, height)
+            {
+                paint_card_close(pixmap, area, self.display_scale);
+            }
         }
         if view.status {
             self.paint_status(pixmap, 0, 0, width)?;
@@ -1592,30 +1737,55 @@ impl Ink {
                 status: false,
             }),
         )?;
-        self.paint_status(pixmap, x, y, w)
+        self.paint_status_at(pixmap, x, y, w, X11_STATUS_TOP)
     }
 
-    fn status_pill(&self, left: i32, top: i32, width: i32) -> Result<Option<StatusPill>> {
+    fn status_pill(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        top_margin: f32,
+    ) -> Result<Option<StatusPill>> {
         let Some((text, _)) = &self.status else {
             return Ok(None);
         };
+        let scale = self.display_scale;
+        let pad_x = (22.0 * scale).round() as i32;
+        let pad_y = (12.0 * scale).round() as i32;
+        let outer_margin = (20.0 * scale).round() as i32;
         let close = if self.status_closable() {
-            STATUS_CLOSE
+            (STATUS_CLOSE * scale).round() as i32
         } else {
             0
         };
-        let block = TextBlock::new(text, 20.0, width - 64 - close)?;
-        let w = (block.width + 44 + close) as f32;
+        let max_w = (width - 2 * pad_x - outer_margin - close).max(1);
+        let block = TextBlock::new(text, 20.0 * f64::from(scale), max_w)?;
+        let w = (block.width + 2 * pad_x + close) as f32;
         Ok(Some(StatusPill {
             x: left as f32 + (width as f32 - w) / 2.0,
-            y: top as f32 + 22.0,
+            y: top as f32 + top_margin * scale,
             width: w,
-            height: (block.height + 24) as f32,
+            height: (block.height + 2 * pad_y) as f32,
+            pad_x: pad_x as f32,
+            pad_y: pad_y as f32,
             block,
         }))
     }
 
     fn paint_status(&self, pixmap: &mut Pixmap, left: i32, top: i32, width: i32) -> Result<()> {
+        self.paint_status_at(pixmap, left, top, width, STATUS_TOP)
+    }
+
+    fn paint_status_at(
+        &self,
+        pixmap: &mut Pixmap,
+        left: i32,
+        top: i32,
+        width: i32,
+        top_margin: f32,
+    ) -> Result<()> {
+        let scale = self.display_scale;
         if let Some((_, tone)) = self.status.as_ref()
             && let Some(StatusPill {
                 block,
@@ -1623,9 +1793,11 @@ impl Ink {
                 y,
                 width: w,
                 height: h,
-            }) = self.status_pill(left, top, width)?
+                pad_x,
+                pad_y,
+            }) = self.status_pill(left, top, width, top_margin)?
         {
-            if let Some(pill) = rounded_rect_path(x, y, w, h, (h / 2.0).min(24.0)) {
+            if let Some(pill) = rounded_rect_path(x, y, w, h, (h / 2.0).min(24.0 * scale)) {
                 let fill = Color(0.08, 0.11, 0.16, 0.90).paint();
                 pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
                 let border = match tone {
@@ -1635,34 +1807,35 @@ impl Ink {
                 };
                 let stroke_paint = Color::parse(border).paint();
                 let stroke = Stroke {
-                    width: 2.5,
+                    width: 2.5 * scale,
                     ..Default::default()
                 };
                 pixmap.stroke_path(&pill, &stroke_paint, &stroke, Transform::identity(), None);
             }
             block.draw(
                 pixmap,
-                (x + 22.0).round() as i32,
-                (y + 12.0).round() as i32,
+                (x + pad_x).round() as i32,
+                (y + pad_y).round() as i32,
                 Color(0.96, 0.98, 1.0, 1.0),
             );
             if self.status_closable() {
-                let (cx, cy) = (x + w - 27.0, y + h / 2.0);
-                if let Some(disc) = PathBuilder::from_circle(cx, cy, 14.0) {
+                let (cx, cy) = (x + w - 27.0 * scale, y + h / 2.0);
+                if let Some(disc) = PathBuilder::from_circle(cx, cy, 14.0 * scale) {
                     let fill = Color(1.0, 1.0, 1.0, 0.16).paint();
                     pixmap.fill_path(&disc, &fill, FillRule::Winding, Transform::identity(), None);
                 }
+                let arm = 5.0 * scale;
                 let mut cross = PathBuilder::new();
-                cross.move_to(cx - 5.0, cy - 5.0);
-                cross.line_to(cx + 5.0, cy + 5.0);
-                cross.move_to(cx + 5.0, cy - 5.0);
-                cross.line_to(cx - 5.0, cy + 5.0);
+                cross.move_to(cx - arm, cy - arm);
+                cross.line_to(cx + arm, cy + arm);
+                cross.move_to(cx + arm, cy - arm);
+                cross.line_to(cx - arm, cy + arm);
                 if let Some(cross) = cross.finish() {
                     let paint = Color(0.96, 0.98, 1.0, 1.0).paint();
                     pixmap.stroke_path(
                         &cross,
                         &paint,
-                        &round_stroke(2.5),
+                        &round_stroke(2.5 * scale),
                         Transform::identity(),
                         None,
                     );
@@ -1800,6 +1973,38 @@ impl Ink {
             _ => bail!("Unsupported shape: {short}"),
         }
         Ok(())
+    }
+}
+
+fn paint_card_close(pixmap: &mut Pixmap, (x, y, w, h): (i32, i32, i32, i32), scale: f32) {
+    let cx = x as f32 + w as f32 / 2.0;
+    let cy = y as f32 + h as f32 / 2.0;
+    let r = (w.min(h) as f32 / 2.0 - 1.5 * scale).max(4.0);
+    if let Some(disc) = PathBuilder::from_circle(cx, cy, r) {
+        let fill = Color(0.08, 0.11, 0.16, 0.90).paint();
+        pixmap.fill_path(&disc, &fill, FillRule::Winding, Transform::identity(), None);
+        let border = Color(1.0, 1.0, 1.0, 0.28).paint();
+        let stroke = Stroke {
+            width: (1.25 * scale).max(1.0),
+            ..Default::default()
+        };
+        pixmap.stroke_path(&disc, &border, &stroke, Transform::identity(), None);
+    }
+    let arm = (r * 0.42).max(2.5);
+    let mut cross = PathBuilder::new();
+    cross.move_to(cx - arm, cy - arm);
+    cross.line_to(cx + arm, cy + arm);
+    cross.move_to(cx + arm, cy - arm);
+    cross.line_to(cx - arm, cy + arm);
+    if let Some(cross) = cross.finish() {
+        let paint = Color(0.96, 0.98, 1.0, 0.96).paint();
+        pixmap.stroke_path(
+            &cross,
+            &paint,
+            &round_stroke((1.8 * scale).max(1.5)),
+            Transform::identity(),
+            None,
+        );
     }
 }
 
@@ -3454,6 +3659,175 @@ mod tests {
             t0,
         )?;
         assert!(ink.reveal_end(t0).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn pure_emoji_renders_visible_foreground_pixels() -> Result<()> {
+        for sample in ["🚀", "✅🚀😀"] {
+            let block = TextBlock::styled(sample, 32.0, 320, INK_TEXT)?;
+            let mut pixmap = Pixmap::new(320, 96).context("emoji pixmap")?;
+            block.draw(&mut pixmap, 8, 8, Color::parse("cyan"));
+            let visible = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert!(
+                visible > 10,
+                "pure emoji {sample:?} rendered only {visible} non-transparent pixels"
+            );
+
+            let mut ink = Ink::new(1280, 720);
+            ink.apply(&json!({
+                "type": "text1",
+                "color": "cyan",
+                "points": [[96, 80]],
+                "text": sample
+            }))?;
+            let mut frame = Pixmap::new(1280, 720).context("emoji frame")?;
+            ink.paint(&mut frame, 1280, 720)?;
+            let cyan_pixels = frame
+                .pixels()
+                .iter()
+                .filter(|p| p.alpha() > 0 && p.blue() > 140 && p.green() > 140 && p.red() < 100)
+                .count();
+            assert!(
+                cyan_pixels > 10,
+                "pure emoji card {sample:?} had only {cyan_pixels} cyan glyph pixels"
+            );
+        }
+
+        // Verify COLRv1-only detection retains COLRv0 and bitmap color tables while flagging
+        // COLRv1-only faces without outlines.
+        fn synthetic_sfnt(tables: &[([u8; 4], &[u8])]) -> Vec<u8> {
+            let mut sorted: Vec<_> = tables.to_vec();
+            sorted.sort_by_key(|(tag, _)| *tag);
+            let n = sorted.len() as u16;
+            let header_len = 12 + sorted.len() * 16;
+            let mut out = Vec::with_capacity(header_len + 64);
+            out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(&[0u8; 6]);
+            let mut offset = header_len as u32;
+            for (tag, bytes) in &sorted {
+                out.extend_from_slice(tag);
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                offset += bytes.len() as u32;
+            }
+            for (_, bytes) in &sorted {
+                out.extend_from_slice(bytes);
+            }
+            out
+        }
+        let colr_v1_no_base = [0, 1, 0, 0, 0, 0, 0, 0];
+        let colr_v0 = [0, 0, 0, 1, 0, 0, 0, 0];
+        let colr_v1_with_v0_base = [0, 1, 0, 2, 0, 0, 0, 0];
+        assert!(is_unrenderable_colrv1_face(
+            &synthetic_sfnt(&[(*b"COLR", &colr_v1_no_base)]),
+            0
+        ));
+        assert!(!is_unrenderable_colrv1_face(
+            &synthetic_sfnt(&[(*b"COLR", &colr_v0)]),
+            0
+        ));
+        assert!(!is_unrenderable_colrv1_face(
+            &synthetic_sfnt(&[(*b"COLR", &colr_v1_with_v0_base)]),
+            0
+        ));
+        assert!(!is_unrenderable_colrv1_face(
+            &synthetic_sfnt(&[(*b"COLR", &colr_v1_no_base), (*b"CBDT", &[0; 8])]),
+            0
+        ));
+        assert!(!is_unrenderable_colrv1_face(
+            &synthetic_sfnt(&[(*b"COLR", &colr_v1_no_base), (*b"sbix", &[0; 8])]),
+            0
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn status_pill_scales_for_hidpi_and_clears_top_bar() -> Result<()> {
+        let mut ink = Ink::new(1280, 720);
+        ink.enable_status_close();
+        ink.set_status("Blocked: sample".into(), Tone::Error);
+
+        ink.set_display_scale(1.0);
+        let pill_1x = ink.status_pill(0, 0, 800, STATUS_TOP)?.unwrap();
+        let close_1x = ink.status_close_area(800, None)?.unwrap();
+        assert!((pill_1x.y - 76.0).abs() < 0.5, "1x y={}", pill_1x.y);
+        assert_eq!(close_1x.1, 76);
+        assert_eq!(close_1x.2, 52);
+
+        ink.set_display_scale(2.0);
+        let pill_2x = ink.status_pill(0, 0, 1600, STATUS_TOP)?.unwrap();
+        let close_2x = ink.status_close_area(1600, None)?.unwrap();
+        assert!((pill_2x.y - 152.0).abs() < 0.5, "2x y={}", pill_2x.y);
+        assert_eq!(close_2x.1, 152);
+        assert_eq!(close_2x.2, 104);
+        assert!(
+            pill_2x.height >= pill_1x.height * 1.8 && pill_2x.height <= pill_1x.height * 2.2,
+            "2x pill height {} did not scale proportionally from 1x {}",
+            pill_2x.height,
+            pill_1x.height
+        );
+
+        let mut pixmap = Pixmap::new(1600, 800).unwrap();
+        ink.paint(&mut pixmap, 1600, 800)?;
+        let cross = pixmap
+            .pixel(
+                (close_2x.0 + close_2x.2 - 54) as u32,
+                (close_2x.1 + close_2x.3 / 2) as u32,
+            )
+            .unwrap();
+        assert!(cross.red() > 200 && cross.blue() > 200);
+        Ok(())
+    }
+
+    #[test]
+    fn chinese_punctuation_stays_attached_after_display_and_inline_formulas() -> Result<()> {
+        for punct in ['。', '，', '；', '：', '！', '？', '、', '》', '」', '』', '】', '）'] {
+            let display_text = format!(r"\[x=1\]{punct}");
+            let shaped = shape_lines(&display_text, 24.0, 600, false)?;
+            assert_eq!(
+                shaped.lines.len(),
+                1,
+                "display formula followed by {punct:?} should not orphan punctuation onto a new line"
+            );
+            assert_eq!(shaped.lines[0].align, LineAlign::Center);
+            assert_eq!(shaped.lines[0].math.len(), 1);
+            assert!(!shaped.lines[0].glyphs.is_empty());
+        }
+
+        let display_with_follow = r"\[x=1\]，后续说明";
+        let shaped_follow = shape_lines(display_with_follow, 24.0, 600, false)?;
+        assert_eq!(shaped_follow.lines.len(), 2);
+        assert_eq!(shaped_follow.lines[0].math.len(), 1);
+        assert!(!shaped_follow.lines[0].glyphs.is_empty());
+
+        // Inline formula followed by Chinese period or comma must never wrap with the
+        // punctuation orphaned alone on the next line.
+        for punct in ['。', '，'] {
+            let inline = format!(r"计算结果是\(x+y\){punct}");
+            let single = shape_lines(&inline, 24.0, 800, false)?;
+            let narrow_width = (single.width - 8.0).max(40.0) as i32;
+            let wrapped = shape_lines(&inline, 24.0, narrow_width, false)?;
+            assert!(wrapped.lines.len() >= 2, "expected wrap for {inline}");
+            let last = wrapped.lines.last().unwrap();
+            assert!(
+                !last.math.is_empty(),
+                "Chinese punctuation {punct:?} orphaned on wrapped line without its formula"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_ink_text_uses_normal_weight_for_variable_fonts() -> Result<()> {
+        assert_eq!(INK_TEXT.weight, Weight::NORMAL);
+        let shaped = shape_lines("你好世界 Hello", 24.0, 600, false)?;
+        assert!(!shaped.lines[0].glyphs.is_empty());
+        for glyph in &shaped.lines[0].glyphs {
+            assert_eq!(glyph.font_weight, Weight::NORMAL);
+        }
         Ok(())
     }
 }

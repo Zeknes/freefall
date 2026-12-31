@@ -1,8 +1,16 @@
 use super::*;
 
 const DESKTOP_WIDTH: i32 = 900;
+const DESKTOP_HEIGHT: i32 = 720;
+const MAX_COMPACT_WRAP: i32 = 540;
 const CHARS_PER_SECOND: f64 = 90.0;
 const MAX_REVEAL: Duration = Duration::from_secs(2);
+
+/// Desktop captures normalize height to 720p (landscape, ultrawide, and portrait tablets),
+/// whereas mobile streams use taller frames (e.g. 540×1170) and small canvases stay 1:1.
+fn is_desktop_canvas(width: i32, height: i32) -> bool {
+    width >= DESKTOP_WIDTH || height == DESKTOP_HEIGHT
+}
 
 #[derive(Clone, Copy, Debug)]
 struct LineSchedule {
@@ -125,6 +133,19 @@ impl Card {
         Rect::from_ltrb(left, top, right, bottom).expect("non-empty card bounds")
     }
 
+    pub(super) fn background_rect(&self) -> Rect {
+        let left = self.placement.tx;
+        let top = self.placement.ty;
+        let right = self.right().max(left + 1.0);
+        let bottom = (top + self.height() * self.placement.sy).max(top + 1.0);
+        Rect::from_ltrb(left, top, right, bottom).expect("non-empty card background")
+    }
+
+    #[cfg(test)]
+    pub(super) fn font_size(&self) -> f32 {
+        self.size
+    }
+
     pub(super) fn text_bottom(&self) -> f32 {
         // Bottom edge of the line box, excluding bottom padding.
         self.placement.ty + (self.height() - self.pad_y) * self.placement.sy
@@ -159,7 +180,10 @@ impl Card {
         let (_, _, w, h) = self.area;
         let available = (w - 2 * self.pad_x() as i32).max(1);
         let compact_wrap = if w >= DESKTOP_WIDTH {
-            available.min((w as f32 * 0.42) as i32).max(1)
+            available
+                .min((w as f32 * 0.42) as i32)
+                .min(MAX_COMPACT_WRAP)
+                .max(1)
         } else {
             available
         };
@@ -453,8 +477,9 @@ impl Ink {
         now: Option<Instant>,
     ) -> Result<()> {
         ensure!(!text.trim().is_empty(), "Empty ink text");
-        // Desktop ink uses 720p coordinates for a 1080p reference display.
-        let (size, padding) = if self.width >= DESKTOP_WIDTH {
+        // Desktop ink uses 720p coordinates for a 1080p reference display (including portrait
+        // tablets whose height is normalized to 720p while width is below DESKTOP_WIDTH).
+        let (size, padding) = if is_desktop_canvas(self.width, self.height) {
             (size * (2.0 / 3.0), 0.5)
         } else {
             (size, 0.43)
@@ -503,6 +528,69 @@ impl Ink {
             }
             self.items.push(InkItem::Card(new));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn portrait_tablet_uses_desktop_font_scale_without_oversizing() -> Result<()> {
+        let mut landscape = Ink::new(1280, 720);
+        let mut portrait = Ink::new(452, 720);
+        let mut phone = Ink::new(540, 1170);
+        let cmd = json!({"type":"text1","points":[[40,40]],"text":"Hello tablet"});
+        landscape.apply(&cmd)?;
+        portrait.apply(&cmd)?;
+        phone.apply(&cmd)?;
+
+        let [InkItem::Card(l_card)] = landscape.items.as_slice() else {
+            panic!("expected landscape card");
+        };
+        let [InkItem::Card(p_card)] = portrait.items.as_slice() else {
+            panic!("expected portrait card");
+        };
+        let [InkItem::Card(m_card)] = phone.items.as_slice() else {
+            panic!("expected phone card");
+        };
+
+        assert!((p_card.font_size() - l_card.font_size()).abs() < 1e-3);
+        assert!(
+            (p_card.font_size() - (26.0 * 2.0 / 3.0)).abs() < 1e-2,
+            "portrait tablet font size should match desktop scale, got {}",
+            p_card.font_size()
+        );
+        assert!(
+            (m_card.font_size() - 26.0).abs() < 1e-2,
+            "mobile canvas should keep unscaled font size, got {}",
+            m_card.font_size()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ultrawide_card_caps_compact_wrap_width() -> Result<()> {
+        let long = "a very long message for ultrawide wrapping ".repeat(12);
+        let mut ultrawide = Ink::new(1720, 720);
+        ultrawide.apply(&json!({"type":"text1","points":[[40,40]],"text":long}))?;
+        let [InkItem::Card(card)] = ultrawide.items.as_slice() else {
+            panic!("expected ultrawide card");
+        };
+        let bounds = card.bounds();
+        // Without MAX_COMPACT_WRAP (540), 1720 * 0.42 = 722 + padding (~748).
+        assert!(
+            bounds.width() <= (MAX_COMPACT_WRAP as f32 + 2.0 * card.pad_x() + 8.0),
+            "ultrawide card too wide: {}",
+            bounds.width()
+        );
+        assert!(
+            bounds.width() < 600.0,
+            "ultrawide card should stay compact (< 600 video px), got {}",
+            bounds.width()
+        );
         Ok(())
     }
 }

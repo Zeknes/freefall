@@ -1097,6 +1097,7 @@ impl SettingsEditor {
             mic_device,
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
+            ink_ttl_seconds: base.ink_ttl_seconds,
             ask_approval: base.ask_approval,
             typewriter: self.typewriter,
             task_memory: merge_setting(base.task_memory, self.task_memory, false),
@@ -5845,6 +5846,10 @@ impl BarApp {
                     {
                         self.dispatch(action);
                     }
+                    let clear = overlay_clear_button(ui, &self.palette);
+                    if clear.clicked() {
+                        self.dispatch(BarAction::ClearOverlay);
+                    }
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
                 // Reuse the hint so a nudge of the mouse never resizes the bar.
@@ -9261,7 +9266,7 @@ impl BarApp {
         } else {
             let mut compact = BAR_WIDTH_COMPACT + minimize;
             if self.state.live_overlay.is_some() {
-                compact += ButtonSpec::CLOSE.min_width + 6.0;
+                compact += (ButtonSpec::CLOSE.min_width + 6.0) * 2.0;
             }
             if self.state.connection == ConnectionState::Disconnected
                 && !self.state.sign_in.is_in_progress()
@@ -9574,6 +9579,7 @@ enum Lead {
     Eye {
         visible: bool,
     },
+    Eraser,
 }
 
 #[derive(Clone, Copy)]
@@ -9708,7 +9714,7 @@ fn button_raw(
         .x;
     let icon_width = match lead {
         Lead::None => 0.0,
-        Lead::Eye { .. } => 13.0,
+        Lead::Eye { .. } | Lead::Eraser => 13.0,
         Lead::Start | Lead::Stop | Lead::Pane(_) => 14.0,
         Lead::Spinner if !label.is_empty() => 13.0,
         _ => LEAD_SIZE,
@@ -9832,6 +9838,14 @@ fn button_raw(
                     center
                 };
                 paint_eye(painter, eye_center, tint.text, visible);
+            }
+            Lead::Eraser => {
+                let eraser_center = if label.is_empty() {
+                    rect.center()
+                } else {
+                    center
+                };
+                paint_eraser(painter, eraser_center, tint.text);
             }
         }
         painter.galley(
@@ -10130,6 +10144,42 @@ fn paint_eye(painter: &egui::Painter, center: Pos2, color: Color32, visible: boo
             Stroke::new(1.75, color),
         );
     }
+}
+
+fn paint_eraser(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let body = vec![
+        center + Vec2::new(-5.2, 1.4),
+        center + Vec2::new(0.4, -4.4),
+        center + Vec2::new(5.4, 0.6),
+        center + Vec2::new(1.2, 4.8),
+        center + Vec2::new(-2.4, 4.8),
+        center + Vec2::new(-5.2, 1.4),
+    ];
+    painter.add(egui::Shape::line(body, stroke));
+    painter.line_segment(
+        [center + Vec2::new(-2.4, -1.5), center + Vec2::new(2.6, 3.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + Vec2::new(-5.5, 4.8), center + Vec2::new(5.8, 4.8)],
+        stroke,
+    );
+}
+
+fn overlay_clear_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    let response = button_raw(
+        ui,
+        "",
+        p.ghost_tint(),
+        Lead::Eraser,
+        true,
+        ButtonSpec::CLOSE,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, "Clear on-screen annotations")
+    });
+    response.on_hover_text("Clear on-screen annotations")
 }
 
 fn overlay_eye_button(ui: &mut egui::Ui, p: &Palette, visible: bool) -> egui::Response {
@@ -15620,5 +15670,137 @@ mod tests {
             saved_planner.system_prompt_file
         );
         Ok(())
+    }
+
+    #[test]
+    fn settings_editor_preserves_ink_ttl_seconds_on_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("config.toml");
+
+        let initial = ConfigFile {
+            ink_ttl_seconds: Some(45),
+            ..Default::default()
+        };
+        initial.save_to_path(&config_path)?;
+
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+
+        let mut editor = SettingsEditor::from_options(&opts);
+        editor.fps = 12.0;
+        let saved = editor.save_now().expect("settings save should succeed");
+        assert_eq!(saved.ink_ttl_seconds, Some(45));
+
+        let reloaded = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(reloaded.ink_ttl_seconds, Some(45));
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_bar_shows_clear_annotations_button_when_overlay_is_live() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", "dark"]);
+        let (mut app, mut rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        app.state.connection = ConnectionState::Connected;
+        app.state.live_mic = Some(true);
+        app.state.live_overlay = Some(true);
+
+        let now = Instant::now();
+        let width_with_overlay = app.target_bar_width();
+        app.state.live_overlay = None;
+        let width_without_overlay = app.target_bar_width();
+        assert!(
+            width_with_overlay >= width_without_overlay + (ButtonSpec::CLOSE.min_width + 6.0) * 2.0 - 0.1,
+            "expected room for both eye and clear buttons: with={width_with_overlay}, without={width_without_overlay}"
+        );
+
+        app.state.live_overlay = Some(true);
+        let find_eraser_center = |shapes: &[egui::epaint::ClippedShape]| -> Option<Pos2> {
+            shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path) if path.points.len() == 6 => {
+                    let min_x = path
+                        .points
+                        .iter()
+                        .map(|p| p.x)
+                        .fold(f32::INFINITY, f32::min);
+                    let max_x = path
+                        .points
+                        .iter()
+                        .map(|p| p.x)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = path
+                        .points
+                        .iter()
+                        .map(|p| p.y)
+                        .fold(f32::INFINITY, f32::min);
+                    let max_y = path
+                        .points
+                        .iter()
+                        .map(|p| p.y)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    Some(Pos2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5))
+                }
+                _ => None,
+            })
+        };
+
+        let out = run_bar_frame(&ctx, &mut app, now, 0.0, vec![]);
+        let center = find_eraser_center(&out.shapes)
+            .expect("expected collapsed clear-annotations eraser icon when live_overlay is Some");
+
+        let _ = run_bar_frame(
+            &ctx,
+            &mut app,
+            now,
+            0.05,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_bar_frame(
+            &ctx,
+            &mut app,
+            now,
+            0.1,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut dispatched = Vec::new();
+        while let Ok(action) = rx.try_recv() {
+            dispatched.push(action);
+        }
+        assert!(
+            dispatched.contains(&BarAction::ClearOverlay),
+            "clicking Clear on-screen annotations should dispatch ClearOverlay, got: {dispatched:?}"
+        );
+
+        app.state.live_overlay = None;
+        let out_hidden = run_bar_frame(&ctx, &mut app, now, 0.2, vec![]);
+        assert!(
+            find_eraser_center(&out_hidden.shapes).is_none(),
+            "clear-annotations icon should not appear when live_overlay is None"
+        );
     }
 }

@@ -480,10 +480,13 @@ impl Screen {
             }
             if self.ink {
                 let text_only = opts.ios_text_only();
-                if directed && text_only {
+                let planner_text_only = directed && opts.planner_text_only();
+                if directed && text_only && opts.planner_text_only() {
                     context.push_str(" The only drawing tool is text1. Use it for [To Planner] reports, which go to the parent. Any position works. Do not use pens or the eraser.");
+                } else if directed && text_only {
+                    context.push_str(" The only drawing tool is text1. Use text1 directly for replies to the user (which go to a panel beside the phone), and start text1 with [To Planner] only when reporting progress or blockers to the parent (delivered without showing on screen). Any position works. Do not use pens or the eraser.");
                 } else if directed && !opts.planner_text_only() {
-                    context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible replies to the user or [To Planner] reports (delivered to the parent without drawing on screen).");
+                    context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes. For content meant for the user, draw it directly on screen with text1 (no prefix). Start text1 with [To Planner] only when reporting progress or blockers to the parent planner (messages prefixed with [To Planner] are delivered to the parent without drawing on screen).");
                 } else if directed {
                     context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for [To Planner] reports (delivered to the parent without drawing on screen).");
                 } else if text_only {
@@ -494,7 +497,7 @@ impl Screen {
                 if opts.mode == Mode::Ios && !text_only {
                     context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
                 } else if opts.mode == Mode::Webos {
-                    if !directed && opts.webos_toasts_enabled() {
+                    if !planner_text_only && opts.webos_toasts_enabled() {
                         context.push_str(" The user sees drawings over a live view of the TV on their computer, and brief text1 replies also appear as on-screen toast notifications on the TV.");
                     } else {
                         context.push_str(" The user sees drawings over a live view of the TV on their computer, not on the TV itself.");
@@ -504,12 +507,12 @@ impl Screen {
                     context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
                 }
                 let toasts = opts.mode == Mode::Webos && opts.webos_toasts_enabled();
-                if !directed && !text_only && !toasts {
+                if !planner_text_only && !text_only && !toasts {
                     context.push_str(r" Write formulas in text1 as LaTeX between \( and \), such as \(\frac{a}{b}\). They are drawn as equations. Do not type LaTeX into an app unless asked.");
                 }
-                if !directed && text_only {
+                if !planner_text_only && text_only {
                     context.push_str(" Answer spoken or typed questions with a brief text1 ink reply.");
-                } else if !directed {
+                } else if !planner_text_only {
                     context.push_str(" Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
                 }
                 if opts.has_local_actions() {
@@ -777,6 +780,14 @@ impl ProbeReport {
                 label: "Overlay",
                 value: overlay.value.clone(),
                 severity: overlay.severity,
+            });
+        }
+        if let Some(niri_rule) = self.check("System & Display", "niri-overlay-capture") {
+            rows.push(ProbeSummaryRow {
+                group: "Display & Overlay",
+                label: "Overlay rule",
+                value: niri_rule.value.clone(),
+                severity: niri_rule.severity,
             });
         }
         if let (Some(sc), Some(rd)) = (
@@ -1095,6 +1106,458 @@ fn missing_tool_label(tool: &str) -> &'static str {
     }
 }
 
+#[cfg(any(not(windows), test))]
+mod niri_overlay_probe {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    use super::{ProbeCheck, ProbeSeverity};
+
+    const MAX_INCLUDE_DEPTH: usize = 16;
+    const MISSING_RULE_HINT: &str = r#"warn (add layer-rule { match namespace="^freefall-overlay$"; block-out-from "screen-capture"; } to ~/.config/niri/config.kdl)"#;
+
+    struct KdlCursor<'a> {
+        src: &'a str,
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    struct KdlNode {
+        commented: bool,
+        name: String,
+        args: Vec<String>,
+        props: Vec<(String, String)>,
+        has_block: bool,
+    }
+
+    impl<'a> KdlCursor<'a> {
+        fn new(src: &'a str) -> Self {
+            Self {
+                src,
+                bytes: src.as_bytes(),
+                pos: 0,
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn peek_at(&self, offset: usize) -> Option<u8> {
+            self.bytes.get(self.pos + offset).copied()
+        }
+
+        fn skip_line_comment(&mut self) {
+            while let Some(b) = self.peek() {
+                if b == b'\n' {
+                    break;
+                }
+                self.pos += 1;
+            }
+        }
+
+        fn skip_block_comment(&mut self) {
+            self.pos += 2;
+            let mut depth = 1usize;
+            while self.pos < self.bytes.len() && depth > 0 {
+                if self.peek() == Some(b'/') && self.peek_at(1) == Some(b'*') {
+                    depth += 1;
+                    self.pos += 2;
+                } else if self.peek() == Some(b'*') && self.peek_at(1) == Some(b'/') {
+                    depth -= 1;
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                }
+            }
+        }
+
+        fn skip_ws(&mut self, include_newlines: bool) {
+            loop {
+                match self.peek() {
+                    Some(b' ' | b'\t' | b'\r') => self.pos += 1,
+                    Some(b'\n') if include_newlines => self.pos += 1,
+                    Some(b'\\') => {
+                        let mut p = self.pos + 1;
+                        while matches!(self.bytes.get(p), Some(b' ' | b'\t' | b'\r')) {
+                            p += 1;
+                        }
+                        if self.bytes.get(p) == Some(&b'\n') {
+                            self.pos = p + 1;
+                        } else if self.bytes.get(p) == Some(&b'/')
+                            && self.bytes.get(p + 1) == Some(&b'/')
+                        {
+                            self.pos = p;
+                            self.skip_line_comment();
+                            if self.peek() == Some(b'\n') {
+                                self.pos += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(b'/') if self.peek_at(1) == Some(b'/') => self.skip_line_comment(),
+                    Some(b'/') if self.peek_at(1) == Some(b'*') => self.skip_block_comment(),
+                    _ => break,
+                }
+            }
+        }
+
+        fn skip_node_separators(&mut self) {
+            loop {
+                self.skip_ws(true);
+                if self.peek() == Some(b';') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn read_quoted_string(&mut self) -> Option<String> {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let ch = self.src[self.pos..].chars().next()?;
+                self.pos += ch.len_utf8();
+                match ch {
+                    '"' => return Some(out),
+                    '\\' => {
+                        let esc = self.src[self.pos..].chars().next()?;
+                        self.pos += esc.len_utf8();
+                        match esc {
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            '\\' => out.push('\\'),
+                            '"' => out.push('"'),
+                            '/' => out.push('/'),
+                            other => out.push(other),
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            None
+        }
+
+        fn read_raw_string(&mut self) -> Option<String> {
+            let start = self.pos;
+            let mut p = start;
+            if self.bytes.get(p) == Some(&b'r') {
+                p += 1;
+            }
+            let mut hashes = 0usize;
+            while self.bytes.get(p) == Some(&b'#') {
+                hashes += 1;
+                p += 1;
+            }
+            if self.bytes.get(p) != Some(&b'"') || (self.bytes[start] != b'r' && hashes == 0) {
+                return None;
+            }
+            p += 1;
+            let content_start = p;
+            while p < self.bytes.len() {
+                if self.bytes[p] == b'"' {
+                    let mut matched = 0usize;
+                    while matched < hashes && self.bytes.get(p + 1 + matched) == Some(&b'#') {
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        let value = self.src[content_start..p].to_owned();
+                        self.pos = p + 1 + hashes;
+                        return Some(value);
+                    }
+                }
+                p += 1;
+            }
+            self.pos = self.bytes.len();
+            None
+        }
+
+        fn read_atom(&mut self) -> Option<String> {
+            if self.peek() == Some(b'"') {
+                return self.read_quoted_string();
+            }
+            if matches!(self.peek(), Some(b'r' | b'#')) {
+                let saved = self.pos;
+                if let Some(s) = self.read_raw_string() {
+                    return Some(s);
+                }
+                self.pos = saved;
+            }
+            let start = self.pos;
+            while let Some(b) = self.peek() {
+                if matches!(
+                    b,
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'}' | b'=' | b'"' | b'(' | b')'
+                ) {
+                    break;
+                }
+                if b == b'/' && matches!(self.peek_at(1), Some(b'/' | b'*' | b'-')) {
+                    break;
+                }
+                self.pos += 1;
+            }
+            (self.pos > start).then(|| self.src[start..self.pos].to_owned())
+        }
+
+        fn skip_block(&mut self) {
+            if self.peek() != Some(b'{') {
+                return;
+            }
+            self.pos += 1;
+            let mut depth = 1usize;
+            while self.pos < self.bytes.len() && depth > 0 {
+                match self.peek() {
+                    Some(b'/') if self.peek_at(1) == Some(b'/') => self.skip_line_comment(),
+                    Some(b'/') if self.peek_at(1) == Some(b'*') => self.skip_block_comment(),
+                    Some(b'"') => {
+                        let _ = self.read_quoted_string();
+                    }
+                    Some(b'r' | b'#') => {
+                        let saved = self.pos;
+                        if self.read_raw_string().is_none() {
+                            self.pos = saved + 1;
+                        }
+                    }
+                    Some(b'{') => {
+                        depth += 1;
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        depth -= 1;
+                        self.pos += 1;
+                    }
+                    _ => self.pos += 1,
+                }
+            }
+        }
+
+        fn consume_slashdash(&mut self) -> bool {
+            if self.peek() == Some(b'/') && self.peek_at(1) == Some(b'-') {
+                self.pos += 2;
+                self.skip_ws(true);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn read_node_header(&mut self) -> Option<KdlNode> {
+            self.skip_node_separators();
+            if self.pos >= self.bytes.len() || self.peek() == Some(b'}') {
+                return None;
+            }
+            let commented = self.consume_slashdash();
+            let name = self.read_atom()?;
+            let mut args = Vec::new();
+            let mut props = Vec::new();
+            let mut has_block = false;
+            loop {
+                self.skip_ws(false);
+                match self.peek() {
+                    None | Some(b'\n' | b';' | b'}') => {
+                        if self.peek() == Some(b';') {
+                            self.pos += 1;
+                        }
+                        break;
+                    }
+                    Some(b'{') => {
+                        has_block = true;
+                        break;
+                    }
+                    _ => {
+                        let entry_commented = self.consume_slashdash();
+                        if self.peek() == Some(b'{') {
+                            if entry_commented {
+                                self.skip_block();
+                                continue;
+                            }
+                            has_block = true;
+                            break;
+                        }
+                        let Some(token) = self.read_atom() else {
+                            self.pos += 1;
+                            continue;
+                        };
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            if let Some(value) = self.read_atom()
+                                && !entry_commented
+                            {
+                                props.push((token, value));
+                            }
+                        } else if !entry_commented {
+                            args.push(token);
+                        }
+                    }
+                }
+            }
+            Some(KdlNode {
+                commented,
+                name,
+                args,
+                props,
+                has_block,
+            })
+        }
+    }
+
+    fn layer_rule_blocks_freefall_overlay(cursor: &mut KdlCursor<'_>) -> bool {
+        if cursor.peek() != Some(b'{') {
+            return false;
+        }
+        cursor.pos += 1;
+        let mut matches_overlay = false;
+        let mut blocks_capture = false;
+        loop {
+            cursor.skip_node_separators();
+            if cursor.pos >= cursor.bytes.len() {
+                break;
+            }
+            if cursor.peek() == Some(b'}') {
+                cursor.pos += 1;
+                break;
+            }
+            let Some(child) = cursor.read_node_header() else {
+                break;
+            };
+            if child.has_block {
+                cursor.skip_block();
+            }
+            if child.commented {
+                continue;
+            }
+            match child.name.as_str() {
+                "match" => {
+                    if child
+                        .props
+                        .iter()
+                        .any(|(k, v)| k == "namespace" && v.contains("freefall-overlay"))
+                    {
+                        matches_overlay = true;
+                    }
+                }
+                "block-out-from" => {
+                    if child
+                        .args
+                        .first()
+                        .is_some_and(|arg| arg == "screen-capture")
+                    {
+                        blocks_capture = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        matches_overlay && blocks_capture
+    }
+
+    fn resolve_include_path(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+            return Some(PathBuf::from(home).join(rest));
+        }
+        let candidate = PathBuf::from(trimmed);
+        if candidate.is_absolute() {
+            Some(candidate)
+        } else {
+            base_dir.map(|dir| dir.join(candidate))
+        }
+    }
+
+    fn scan_kdl_for_overlay_block(
+        content: &str,
+        base_dir: Option<&Path>,
+        visited: &mut HashSet<PathBuf>,
+        depth: usize,
+    ) -> bool {
+        let mut cursor = KdlCursor::new(content);
+        while let Some(node) = cursor.read_node_header() {
+            if node.commented {
+                if node.has_block {
+                    cursor.skip_block();
+                }
+                continue;
+            }
+            if node.name == "layer-rule" && node.has_block {
+                if layer_rule_blocks_freefall_overlay(&mut cursor) {
+                    return true;
+                }
+                continue;
+            }
+            if node.name == "include" {
+                if node.has_block {
+                    cursor.skip_block();
+                }
+                if depth >= MAX_INCLUDE_DEPTH {
+                    continue;
+                }
+                let Some(raw_path) = node.args.first() else {
+                    continue;
+                };
+                let Some(include_path) = resolve_include_path(raw_path, base_dir) else {
+                    continue;
+                };
+                let canonical =
+                    std::fs::canonicalize(&include_path).unwrap_or_else(|_| include_path.clone());
+                if !visited.insert(canonical) {
+                    continue;
+                }
+                if let Ok(included) = std::fs::read_to_string(&include_path)
+                    && scan_kdl_for_overlay_block(
+                        &included,
+                        include_path.parent(),
+                        visited,
+                        depth + 1,
+                    )
+                {
+                    return true;
+                }
+                continue;
+            }
+            if node.has_block {
+                cursor.skip_block();
+            }
+        }
+        false
+    }
+
+    pub(super) fn check_at(config_path: Option<&Path>) -> ProbeCheck {
+        let blocked = config_path.is_some_and(|path| {
+            let Ok(content) = std::fs::read_to_string(path) else {
+                return false;
+            };
+            let mut visited = HashSet::new();
+            visited.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+            scan_kdl_for_overlay_block(&content, path.parent(), &mut visited, 0)
+        });
+        if blocked {
+            ProbeCheck::new(
+                "niri-overlay-capture",
+                "ok (blocked from screen-capture)",
+                ProbeSeverity::Ok,
+            )
+        } else {
+            ProbeCheck::new("niri-overlay-capture", MISSING_RULE_HINT, ProbeSeverity::Warn)
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn check_default() -> ProbeCheck {
+        let path = crate::config::default_config_dir().map(|dir| dir.join("niri/config.kdl"));
+        check_at(path.as_deref())
+    }
+}
+
 #[cfg(not(windows))]
 fn missing_tool_severity(compositor: Compositor, tool: &str) -> ProbeSeverity {
     match (compositor, tool) {
@@ -1205,6 +1668,10 @@ pub(crate) async fn probe_report_for(
             None => ("unset", ProbeSeverity::Info),
         };
         sys_checks.push(ProbeCheck::new("UMBRIEL_SOCKET", umbriel_text, umbriel_sev));
+
+        if compositor == Compositor::Niri {
+            sys_checks.push(niri_overlay_probe::check_default());
+        }
 
         #[cfg(target_os = "linux")]
         if wayland_display.is_some() {
@@ -2970,6 +3437,127 @@ mod tests {
             raw_only_session["context"].as_str().unwrap(),
             "VERBATIM ONLY"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn planner_with_audio_preserves_text1_screen_reply_and_latex_guidance() {
+        let screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--print-context"]);
+        opts.apply_config(&crate::config::ConfigFile {
+            planner: Some(crate::config::PlannerConfig {
+                enabled: true,
+                use_audio_settings: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(opts.planner_enabled());
+        assert!(!opts.planner_text_only());
+        let voice_ctx = screen.session(&opts)["context"].as_str().unwrap().to_owned();
+        assert!(
+            voice_ctx.contains(r"LaTeX between \( and \)"),
+            "planner with audio should retain LaTeX formula guidance: {voice_ctx}"
+        );
+        assert!(
+            voice_ctx.contains("Answer spoken or typed questions on screen with a brief, readable text1 ink reply."),
+            "planner with audio should retain text1 screen reply guidance: {voice_ctx}"
+        );
+        assert!(
+            voice_ctx.contains("draw it directly on screen with text1 (no prefix)")
+                && voice_ctx.contains("Start text1 with [To Planner] only when reporting"),
+            "planner with audio should distinguish user text1 from [To Planner] reports: {voice_ctx}"
+        );
+
+        // Strict text-only planner keeps the original planner-only text1 restrictions.
+        opts.loaded_config
+            .planner
+            .as_mut()
+            .unwrap()
+            .use_audio_settings = false;
+        assert!(opts.planner_text_only());
+        let strict_ctx = screen.session(&opts)["context"].as_str().unwrap().to_owned();
+        assert!(!strict_ctx.contains(r"LaTeX between \( and \)"));
+        assert!(!strict_ctx.contains("Answer spoken or typed questions on screen"));
+        assert!(strict_ctx.contains("text1 for [To Planner] reports"));
+    }
+
+    #[test]
+    fn niri_overlay_capture_probe_checks_direct_missing_and_included_rules() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Direct matching rule in config.kdl -> Ok
+        let direct = dir.path().join("direct.kdl");
+        std::fs::write(
+            &direct,
+            r#"
+layer-rule {
+    match namespace="^freefall-overlay$"
+    block-out-from "screen-capture"
+}
+"#,
+        )?;
+        let ok_check = niri_overlay_probe::check_at(Some(&direct));
+        assert_eq!(ok_check.key, "niri-overlay-capture");
+        assert_eq!(ok_check.severity, ProbeSeverity::Ok);
+        assert_eq!(ok_check.value, "ok (blocked from screen-capture)");
+
+        // 2. Missing / commented-out / wrong block-out-from rule -> Warn with config hint
+        let missing = dir.path().join("missing.kdl");
+        std::fs::write(
+            &missing,
+            r#"
+// layer-rule { match namespace="^freefall-overlay$"; block-out-from "screen-capture"; }
+/- layer-rule {
+    match namespace="^freefall-overlay$"
+    block-out-from "screen-capture"
+}
+layer-rule {
+    match namespace="^freefall-overlay$"
+    block-out-from "screencast"
+}
+layer-rule {
+    match namespace="^waybar$"
+    block-out-from "screen-capture"
+}
+"#,
+        )?;
+        let warn_check = niri_overlay_probe::check_at(Some(&missing));
+        assert_eq!(warn_check.severity, ProbeSeverity::Warn);
+        assert!(
+            warn_check.value.contains(
+                r#"add layer-rule { match namespace="^freefall-overlay$"; block-out-from "screen-capture"; } to ~/.config/niri/config.kdl"#
+            ),
+            "unexpected warn message: {}",
+            warn_check.value
+        );
+
+        // Non-existent config file also warns cleanly without erroring.
+        let nonexistent = niri_overlay_probe::check_at(Some(&dir.path().join("absent.kdl")));
+        assert_eq!(nonexistent.severity, ProbeSeverity::Warn);
+
+        // 3. Included recursively via `include` (with cycle guard) -> Ok
+        let sub_dir = dir.path().join("conf.d");
+        std::fs::create_dir_all(&sub_dir)?;
+        let root_cfg = dir.path().join("config.kdl");
+        let mid_cfg = sub_dir.join("mid.kdl");
+        let leaf_cfg = sub_dir.join("overlay.kdl");
+        std::fs::write(&root_cfg, "include \"conf.d/mid.kdl\"\n")?;
+        std::fs::write(
+            &mid_cfg,
+            "include \"../config.kdl\"\ninclude optional=true \"overlay.kdl\"\n",
+        )?;
+        std::fs::write(
+            &leaf_cfg,
+            "layer-rule { match namespace=r#\"^freefall-overlay$\"#; block-out-from \"screen-capture\"; }\n",
+        )?;
+        let inc_check = niri_overlay_probe::check_at(Some(&root_cfg));
+        assert_eq!(inc_check.severity, ProbeSeverity::Ok);
+        assert_eq!(inc_check.value, "ok (blocked from screen-capture)");
         Ok(())
     }
 }

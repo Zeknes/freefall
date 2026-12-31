@@ -559,6 +559,7 @@ pub struct Session<'a> {
     opts: &'a Options,
     // None while the serial command executor is busy.
     last_activity: Mutex<Option<tokio::time::Instant>>,
+    last_ink_draw: Mutex<Option<tokio::time::Instant>>,
     trace: &'a Trace,
     start: Instant,
     outgoing: mpsc::Sender<Packet>,
@@ -621,6 +622,7 @@ pub fn pair<'a>(
     let session = Session {
         opts,
         last_activity: Mutex::new(Some(tokio::time::Instant::now())),
+        last_ink_draw: Mutex::new(None),
         trace,
         start: Instant::now(),
         outgoing,
@@ -727,6 +729,21 @@ fn marker_text(value: &str) -> String {
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
         " ",
     )
+}
+
+fn strip_to_planner_prefix(text: &str) -> Option<&str> {
+    const PREFIX: &str = "[to planner]";
+    let trimmed = text.trim_start();
+    let head = trimmed.get(..PREFIX.len())?;
+    head.eq_ignore_ascii_case(PREFIX)
+        .then(|| &trimmed[PREFIX.len()..])
+}
+
+fn is_clear_drawing(kind: &str, cmd: &Value) -> bool {
+    let short = kind.rsplit('.').next().unwrap_or_default();
+    short == "clear"
+        || short == "eraser"
+        || (short == "ink" && cmd["tool"].as_str() == Some("eraser"))
 }
 
 fn planner_reply_text(cmd: &Value) -> Option<&str> {
@@ -847,11 +864,8 @@ impl Session<'_> {
     }
 
     fn record_milestone_from_text(&self, text: &str) {
-        let clean = text
-            .trim()
-            .strip_prefix("[To Planner]")
-            .unwrap_or(text.trim())
-            .trim();
+        let trimmed = text.trim();
+        let clean = strip_to_planner_prefix(trimmed).unwrap_or(trimmed).trim();
         if clean.is_empty() {
             return;
         }
@@ -2016,6 +2030,12 @@ impl Session<'_> {
         let mut polling_since = None;
         loop {
             let watchdog_active = self.watchdog.lock().unwrap().is_active();
+            let ink_ttl_deadline = self.opts.ink_ttl().and_then(|ttl| {
+                self.last_ink_draw
+                    .lock()
+                    .unwrap()
+                    .map(|drawn_at| drawn_at + ttl)
+            });
             let command = tokio::select! {
                 biased;
                 Ok(()) = changes.changed() => {
@@ -2041,6 +2061,34 @@ impl Session<'_> {
                 ) => {
                     polling_since = None;
                     backend.release_inputs().await?;
+                    continue;
+                }
+                _ = async {
+                    if let Some(deadline) = ink_ttl_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if ink_ttl_deadline.is_some() => {
+                    let expired = self.opts.ink_ttl().is_some_and(|ttl| {
+                        let mut last = self.last_ink_draw.lock().unwrap();
+                        if last.is_some_and(|drawn_at| {
+                            tokio::time::Instant::now().saturating_duration_since(drawn_at) >= ttl
+                        }) {
+                            *last = None;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if expired && backend.screen.ink {
+                        let mut speech = self.speech.lock().await;
+                        backend
+                            .execute(&json!({"type":"annotations.clear"}))
+                            .await?;
+                        self.cancel_speech(&mut speech);
+                        self.notify(SessionEvent::Cleared);
+                    }
                     continue;
                 }
                 _ = sleep(WATCHDOG_TICK), if watchdog_active => {
@@ -2072,6 +2120,7 @@ impl Session<'_> {
                         continue;
                     }
                     if backend.screen.ink {
+                        *self.last_ink_draw.lock().unwrap() = None;
                         let mut speech = self.speech.lock().await;
                         backend
                             .execute(&json!({"type":"annotations.clear"}))
@@ -2163,8 +2212,12 @@ impl Session<'_> {
                             self.watchdog.lock().unwrap().deactivate();
                         }
                         let reply = ink::is_reply(cmd);
-                        let planner_reply =
-                            self.planner.is_some() && planner_reply_text(cmd).is_some();
+                        let planner_reply = self.planner.as_ref().is_some_and(|planner| {
+                            planner_reply_text(cmd).is_some_and(|text| {
+                                strip_to_planner_prefix(text).is_some()
+                                    || (self.opts.planner_text_only() && planner.has_active_task())
+                            })
+                        });
                         let speech = if ink::is_drawing(kind) && !planner_reply {
                             Some(self.speech.lock().await)
                         } else {
@@ -2354,19 +2407,35 @@ impl Session<'_> {
                                 .lock()
                                 .unwrap()
                                 .on_command(kind, result.is_ok(), cmd_now);
+                            if drawing && result.is_ok() {
+                                let short = kind.rsplit('.').next().unwrap_or_default();
+                                if short == "clear" {
+                                    *self.last_ink_draw.lock().unwrap() = None;
+                                } else if !is_clear_drawing(kind, cmd) {
+                                    *self.last_ink_draw.lock().unwrap() =
+                                        Some(tokio::time::Instant::now());
+                                }
+                            }
                         }
                         if reply && result.is_ok()
                             && let Some(text) = reply_text
                         {
                             self.record_milestone_from_text(text);
                         }
+                        let planner_reply_for_report = reply_text.map(|text| {
+                            if let Some(rest) = strip_to_planner_prefix(text) {
+                                std::borrow::Cow::Owned(format!("[To Planner]{rest}"))
+                            } else {
+                                std::borrow::Cow::Borrowed(text)
+                            }
+                        });
                         if !superseded
                             && let Some(planner) = &self.planner
                             && planner.command(
                                 directive.as_deref(),
                                 kind,
                                 result.is_ok(),
-                                reply_text,
+                                planner_reply_for_report.as_deref(),
                             )
                         {
                             self.refresh_planner_activity(planner).await?;
@@ -2483,6 +2552,7 @@ impl Session<'_> {
     }
 
     async fn clear_overlay(&self, renderer: Option<&Renderer>) -> Result<()> {
+        *self.last_ink_draw.lock().unwrap() = None;
         let mut speech = self.speech.lock().await;
         self.freshness.capture.clear_banner();
         let result = match renderer {
@@ -6902,6 +6972,94 @@ exec "$CAT" tile.jpg
             }),
             "expected runtime error in observer logs: {logs:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ink_ttl_auto_clears_after_idle_and_resets_on_new_draw() -> Result<()> {
+        use crate::renderer::{Applied, Renderer, Request};
+
+        let mut opts = Options::parse_from(["freefall", "--bar"]);
+        opts.apply_config(&crate::config::ConfigFile {
+            ink_ttl_seconds: Some(10),
+            ..Default::default()
+        });
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (renderer, mut draw_requests) = Renderer::channel();
+        backend.renderer = Some(renderer);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let session = session.with_observer(obs_tx);
+        session.freshness.record_delivery(0);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let recv_task = session.receive(events, cmd_tx);
+        let exec_task = session.commands(&mut backend, cmd_rx, false);
+
+        let driver = async {
+            receive(&peer, json!({"type": "session.created"})).await?;
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": [
+                    {"op": "ready", "command_id": "d1", "command": {"type": "computer.ink", "tool": "text1", "text": "First note", "points": [[20, 20]]}}
+                ]}),
+            )
+            .await?;
+
+            let Request::Apply(first, reply) = draw_requests.recv().await.unwrap() else {
+                bail!("expected Apply for first draw");
+            };
+            assert_eq!(first["text"], "First note");
+            reply.send(Ok(Applied::default())).unwrap();
+            let _ = next_command_results(&mut peer).await?;
+
+            // Advance 6s (< 10s TTL) and draw again; TTL should reset rather than clear at 10s.
+            tokio::time::advance(Duration::from_secs(6)).await;
+            tokio::task::yield_now().await;
+            assert!(draw_requests.try_recv().is_err());
+
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": [
+                    {"op": "ready", "command_id": "d2", "command": {"type": "computer.ink", "tool": "text1", "text": "Second note", "points": [[40, 40]]}}
+                ]}),
+            )
+            .await?;
+            let Request::Apply(second, reply) = draw_requests.recv().await.unwrap() else {
+                bail!("expected Apply for second draw");
+            };
+            assert_eq!(second["text"], "Second note");
+            reply.send(Ok(Applied::default())).unwrap();
+            let _ = next_command_results(&mut peer).await?;
+
+            // Advance another 6s (12s total since first draw, 6s since second): must NOT clear yet.
+            tokio::time::advance(Duration::from_secs(6)).await;
+            tokio::task::yield_now().await;
+            assert!(draw_requests.try_recv().is_err());
+
+            // Advance 5 more seconds (11s since second draw >= 10s TTL): must auto-clear once.
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let Request::Apply(clear_cmd, reply) = draw_requests.recv().await.unwrap() else {
+                bail!("expected Apply for TTL clear");
+            };
+            assert_eq!(clear_cmd["type"], "annotations.clear");
+            reply.send(Ok(Applied { cleared: true, ..Applied::default() })).unwrap();
+
+            // Wait another 20s with no new drawings: must NOT clear a second time.
+            tokio::time::advance(Duration::from_secs(20)).await;
+            tokio::task::yield_now().await;
+            assert!(draw_requests.try_recv().is_err());
+
+            peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+
+        tokio::try_join!(recv_task, exec_task, driver)?;
+        let cleared_count = std::iter::from_fn(|| obs_rx.try_recv().ok())
+            .filter(|ev| matches!(ev, SessionEvent::Cleared))
+            .count();
+        assert_eq!(cleared_count, 1);
         Ok(())
     }
 }

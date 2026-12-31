@@ -5,14 +5,62 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Item(usize),
+    #[cfg(any(windows, test))]
     Shape(usize),
 }
 
 impl Ink {
+    #[cfg(any(windows, test))]
     pub(crate) fn has_targets(&self) -> bool {
         !self.items.is_empty() || !self.shapes.is_empty()
     }
 
+    /// Close button rectangles (in buffer pixels) for all visible cards, topmost first.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn card_close_areas(
+        &self,
+        width: i32,
+        height: i32,
+        view: Option<View>,
+    ) -> Vec<((i32, i32, i32, i32), Target)> {
+        if !self.card_close || width <= 0 || height <= 0 {
+            return Vec::new();
+        }
+        let (_, scale) = self.view_transform(width, height, view);
+        self.items
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, item)| {
+                let InkItem::Card(card) = item else {
+                    return None;
+                };
+                let area = self.card_close_area(card, scale, width, height)?;
+                Some((area, Target::Item(index)))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hit_card_close(
+        &self,
+        point: (i32, i32),
+        size: (u32, u32),
+        view: Option<View>,
+    ) -> Option<Target> {
+        let (x, y) = point;
+        if x < 0 || y < 0 || x as u32 >= size.0 || y as u32 >= size.1 {
+            return None;
+        }
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        self.card_close_areas(w, h, view)
+            .into_iter()
+            .find_map(|((rx, ry, rw, rh), target)| {
+                (x >= rx && x < rx + rw && y >= ry && y < ry + rh).then_some(target)
+            })
+    }
+
+    #[cfg(any(windows, test))]
     pub(crate) fn hit(
         &self,
         point: (i32, i32),
@@ -69,6 +117,7 @@ impl Ink {
                     self.can_stack = false;
                 }
             }
+            #[cfg(any(windows, test))]
             Target::Shape(index) if index < self.shapes.len() => {
                 self.shapes.remove(index);
             }
@@ -102,9 +151,9 @@ mod tests {
         assert!(!ink.has_targets());
         ink.apply(&json!({"type":"drawing.fill","x":100,"y":10,"width":200,"height":150}))?;
         assert!(ink.has_targets());
-        assert_eq!(ink.hit((200, 40), (400, 200), None), None);
+        assert_eq!(ink.hit((200, 95), (400, 200), None), None);
         ink.set_status(String::new(), Tone::Info);
-        assert_eq!(ink.hit((200, 40), (400, 200), None), Some(Target::Shape(0)));
+        assert_eq!(ink.hit((200, 95), (400, 200), None), Some(Target::Shape(0)));
         ink.apply(&json!({"type":"pen","points":[[150,100],[250,100]]}))?;
         for _ in 0..MAX_VECTOR_ITEMS {
             ink.apply(&json!({"type":"pen","points":[[10,10],[20,20]]}))?;
@@ -213,6 +262,48 @@ mod tests {
         let r = card.bounds();
         let point = (r.left() as i32 + 14, r.top() as i32 + 14);
         assert_eq!(ink.hit(point, (640, 360), None), Some(Target::Item(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn card_close_buttons_hit_topmost_card_scale_for_hidpi_and_dismiss_cleanly() -> Result<()> {
+        let mut ink = Ink::new(1280, 720);
+        ink.apply(&json!({"type":"text1","points":[[120,140]],"text":"First card"}))?;
+        ink.apply(&json!({"type":"text1","points":[[520,140]],"text":"Second card"}))?;
+        assert!(ink.card_close_areas(2560, 1440, None).is_empty());
+
+        ink.enable_card_close();
+        ink.set_display_scale(2.0);
+        let areas = ink.card_close_areas(2560, 1440, None);
+        assert_eq!(areas.len(), 2);
+        assert_eq!(areas[0].1, Target::Item(1));
+        assert_eq!(areas[1].1, Target::Item(0));
+        for &((x, y, w, h), _) in &areas {
+            assert!(x >= 0 && y >= 0 && x + w <= 2560 && y + h <= 1440);
+            assert!((44..=52).contains(&w), "expected 2x hit width, got {w}");
+            assert!((44..=52).contains(&h), "expected 2x hit height, got {h}");
+        }
+
+        // Verify the rendered × badge has bright foreground pixels at each close button center.
+        let mut pixmap = Pixmap::new(2560, 1440).unwrap();
+        ink.paint(&mut pixmap, 2560, 1440)?;
+        let (rx, ry, rw, rh) = areas[0].0;
+        let center = pixmap
+            .pixel((rx + rw / 2) as u32, (ry + rh / 2) as u32)
+            .unwrap();
+        assert!(center.red() > 180 && center.green() > 180 && center.blue() > 180);
+
+        // Clicking card 1's close button dismisses only card 1, leaving card 0 intact.
+        let target = ink
+            .hit_card_close((rx + rw / 2, ry + rh / 2), (2560, 1440), None)
+            .unwrap();
+        assert_eq!(target, Target::Item(1));
+        assert!(ink.dismiss(target));
+        assert_eq!(ink.card_close_areas(2560, 1440, None).len(), 1);
+        assert_eq!(ink.card_close_areas(2560, 1440, None)[0].1, Target::Item(0));
+
+        // Clicking empty space outside the remaining close button returns None.
+        assert_eq!(ink.hit_card_close((10, 10), (2560, 1440), None), None);
         Ok(())
     }
 }

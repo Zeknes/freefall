@@ -401,6 +401,8 @@ pub struct ConfigFile {
     pub system_audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_ttl_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_approval: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -494,6 +496,9 @@ impl ConfigFile {
                 radius <= MAX_BAR_CORNER_RADIUS,
                 "Use bar_corner_radius between 0 and {MAX_BAR_CORNER_RADIUS}"
             );
+        }
+        if let Some(seconds) = self.ink_ttl_seconds {
+            ensure!(seconds <= 3600, "Use ink_ttl_seconds between 0 and 3600");
         }
         if let Some(effort) = &self.reasoning_effort {
             ensure!(
@@ -1016,6 +1021,7 @@ mod tests {
             mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
             system_audio: Some(true),
             overlay: Some(false),
+            ink_ttl_seconds: Some(30),
             ask_approval: Some(true),
             typewriter: Some(true),
             task_memory: Some(true),
@@ -1096,6 +1102,7 @@ mod tests {
         cfg.save_to_path(&toml_path)?;
         let raw_toml = std::fs::read_to_string(&toml_path)?;
         assert!(raw_toml.contains("bar_theme = \"dark\""));
+        assert!(raw_toml.contains("ink_ttl_seconds = 30"));
         assert!(raw_toml.contains("task_memory = true"));
         assert!(raw_toml.contains("mic_device = \"alsa_input.usb-Blue_Yeti-00.mono-fallback\""));
         assert!(
@@ -1149,6 +1156,19 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_timeout.validate().is_err());
+
+        let bad_ink_ttl = ConfigFile {
+            ink_ttl_seconds: Some(3601),
+            ..Default::default()
+        };
+        assert!(bad_ink_ttl.validate().is_err());
+        for valid_ttl in [None, Some(0), Some(3600)] {
+            let ok_ink_ttl = ConfigFile {
+                ink_ttl_seconds: valid_ttl,
+                ..Default::default()
+            };
+            assert!(ok_ink_ttl.validate().is_ok(), "{valid_ttl:?}");
+        }
 
         let bad_mic_device = ConfigFile {
             mic_device: Some("bad\ndevice".into()),

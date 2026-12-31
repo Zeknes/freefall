@@ -2290,6 +2290,143 @@ async fn auto_confirm_in_planner_mode_passes_while_held_and_after_batch_failure(
     Ok(())
 }
 
+#[tokio::test]
+async fn planner_with_audio_draws_normal_text1_on_overlay_and_hides_to_planner_reports()
+-> Result<()> {
+    use crate::renderer::{Applied, Renderer, Request};
+
+    let mut opts = Options::parse_from([
+        "freefall",
+        "--bar",
+        "--planner",
+        "--planner-mode",
+        "step",
+        "--prompt",
+        "Assist user and report blockers",
+    ]);
+    opts.apply_config(&crate::config::ConfigFile {
+        planner: Some(crate::config::PlannerConfig {
+            enabled: true,
+            mode: crate::config::PlannerMode::Step,
+            use_audio_settings: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(opts.planner_enabled());
+    assert!(!opts.planner_text_only());
+
+    // --print-context / Screen::session must preserve text1 screen reply + LaTeX guidance.
+    let offer_ctx = crate::sandbox::SCREEN.session(&opts)["context"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(offer_ctx.contains(r"LaTeX between \( and \)"));
+    assert!(
+        offer_ctx
+            .contains("Answer spoken or typed questions on screen with a brief, readable text1 ink reply.")
+    );
+    assert!(offer_ctx.contains("[To Planner]"));
+
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (renderer, mut draw_requests) = Renderer::channel();
+    backend.renderer = Some(renderer);
+    let (mut session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    let mut requests = fake_model(&mut session, 0).await?;
+    let (observer, mut log) = mpsc::unbounded_channel();
+    let session = session.with_observer(observer);
+
+    let drive = async {
+        incoming(&peer, json!({"type": "session.created"})).await?;
+        let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+        answer
+            .send(response("set_directive", "", "Help user and report status"))
+            .unwrap();
+        let event = next_event(&mut peer).await?;
+        accept(&peer, &event).await?;
+        let _ = next_activity(&mut log).await;
+
+        let (_, _, hold_review) = next_review(&mut peer, &mut requests).await?;
+        incoming(
+            &peer,
+            json!({"type": "computer.commands", "updates": [
+                {"op": "ready", "command_id": "u1", "command": {"type": "computer.ink", "tool": "text1", "text": "The answer is 42", "points": [[40, 40]]}},
+                {"op": "ready", "command_id": "p1", "command": {"type": "computer.ink", "tool": "text1", "text": "[To Planner] Step one complete", "points": [[10, 10]]}},
+                {"op": "ready", "command_id": "p2", "command": {"type": "computer.ink", "tool": "text1", "text": "  [to planner] Waiting on dialog", "points": [[15, 15]]}}
+            ]}),
+        )
+        .await?;
+
+        // Normal text1 MUST be drawn on the overlay, while [To Planner] reports MUST stay hidden.
+        let Request::Apply(user_draw, reply) =
+            timeout(Duration::from_secs(2), draw_requests.recv())
+                .await?
+                .unwrap()
+        else {
+            panic!("expected Apply for normal user text1");
+        };
+        assert_eq!(user_draw["text"], "The answer is 42");
+        reply.send(Ok(Applied::default())).unwrap();
+
+        let ack = next_event(&mut peer).await?;
+        assert_eq!(ack["type"], "computer.command.results");
+        let results = ack["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r["status"] == "succeeded"));
+        assert!(
+            draw_requests.try_recv().is_err(),
+            "[To Planner] messages must not be drawn on screen"
+        );
+
+        hold_review
+            .send(response("wait_for_update", "Acknowledged", ""))
+            .unwrap();
+        let (context, _, done) = next_review(&mut peer, &mut requests).await?;
+        assert_eq!(
+            ageless(&context["task"]["progress"]["reports"]),
+            json!([
+                {"directive_number": 1, "queue_number": 0, "text": "Step one complete"},
+                {"directive_number": 1, "queue_number": 0, "text": "Waiting on dialog"}
+            ])
+        );
+        assert_eq!(
+            context["task"]["progress"]["observations"],
+            json!([{"reply": "The answer is 42"}])
+        );
+        done.send(response("finish_task", "Done", "Done")).unwrap();
+        let _ = next_event(&mut peer).await?;
+
+        // After finishing the task (voice standby), normal text1 still draws on overlay.
+        incoming(
+            &peer,
+            json!({"type": "computer.commands", "updates": [
+                {"op": "ready", "command_id": "v1", "command": {"type": "computer.ink", "tool": "text1", "text": "Voice standby answer", "points": [[50, 50]]}}
+            ]}),
+        )
+        .await?;
+        let Request::Apply(voice_draw, reply) =
+            timeout(Duration::from_secs(2), draw_requests.recv())
+                .await?
+                .unwrap()
+        else {
+            panic!("expected Apply for voice standby text1");
+        };
+        assert_eq!(voice_draw["text"], "Voice standby answer");
+        reply.send(Ok(Applied::default())).unwrap();
+        let voice_ack = next_event(&mut peer).await?;
+        assert_eq!(voice_ack["results"][0]["status"], "succeeded");
+
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(session.run(&mut backend, events), drive)
+    })
+    .await??;
+    Ok(())
+}
+
 /// Ages depend on scheduling, so exact comparisons leave them out.
 fn ageless(value: &Value) -> Value {
     let mut value = value.clone();

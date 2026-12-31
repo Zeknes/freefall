@@ -102,8 +102,8 @@ mod linux {
     use std::{
         env,
         fs::File,
-        io::{ErrorKind, Write},
-        os::fd::AsFd,
+        io::ErrorKind,
+        os::{fd::AsFd, unix::fs::FileExt},
         time::{Duration, Instant},
     };
 
@@ -155,10 +155,129 @@ mod linux {
 
     use super::{LogicalOutput, OutputTarget};
     use crate::{
-        ink::{Ink, View, pixmap_to_bgra_in_place},
+        ink::{Ink, View, dismiss::Target as DismissTarget, pixmap_to_bgra_in_place},
         protocol::Screen,
         renderer::Request,
     };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CloseTarget {
+        Status,
+        Card(DismissTarget),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BackingState {
+        Fresh,
+        Transparent,
+        Opaque,
+    }
+
+    const MAX_SHM_SLOTS: usize = 2;
+
+    struct ShmSlot<B> {
+        id: u64,
+        buffer: B,
+        width: u32,
+        height: u32,
+        busy: bool,
+        transparent: bool,
+    }
+
+    struct ShmPool<B> {
+        slots: Vec<ShmSlot<B>>,
+        retired: Vec<(u64, B)>,
+        next_id: u64,
+    }
+
+    impl<B> ShmPool<B> {
+        fn new() -> Self {
+            Self {
+                slots: Vec::new(),
+                retired: Vec::new(),
+                next_id: 1,
+            }
+        }
+
+        fn next_id(&mut self) -> u64 {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        }
+
+        fn mark_released(&mut self, id: u64, mut destroy: impl FnMut(B)) {
+            if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+                slot.busy = false;
+            } else if let Some(pos) = self.retired.iter().position(|(rid, _)| *rid == id) {
+                let (_, buf) = self.retired.swap_remove(pos);
+                destroy(buf);
+            }
+        }
+
+        fn prepare_for_size(&mut self, width: u32, height: u32, mut destroy: impl FnMut(B)) {
+            let mut keep = Vec::with_capacity(self.slots.len());
+            for slot in self.slots.drain(..) {
+                if slot.width == width && slot.height == height {
+                    keep.push(slot);
+                } else if slot.busy {
+                    self.retired.push((slot.id, slot.buffer));
+                } else {
+                    destroy(slot.buffer);
+                }
+            }
+            self.slots = keep;
+        }
+
+        fn idle_index(&self, width: u32, height: u32) -> Option<usize> {
+            self.slots
+                .iter()
+                .position(|s| !s.busy && s.width == width && s.height == height)
+        }
+
+        fn commit_new(
+            &mut self,
+            id: u64,
+            width: u32,
+            height: u32,
+            transparent: bool,
+            buffer: B,
+        ) -> &B {
+            if self.slots.len() < MAX_SHM_SLOTS {
+                self.slots.push(ShmSlot {
+                    id,
+                    buffer,
+                    width,
+                    height,
+                    busy: true,
+                    transparent,
+                });
+                &self.slots.last().unwrap().buffer
+            } else {
+                self.retired.push((id, buffer));
+                &self.retired.last().unwrap().1
+            }
+        }
+
+        fn destroy_all(&mut self, mut destroy: impl FnMut(B)) {
+            for slot in self.slots.drain(..) {
+                destroy(slot.buffer);
+            }
+            for (_, buf) in self.retired.drain(..) {
+                destroy(buf);
+            }
+        }
+    }
+
+    fn hit_close_region(
+        regions: &[((i32, i32, i32, i32), CloseTarget)],
+        (lx, ly): (f64, f64),
+    ) -> Option<CloseTarget> {
+        let px = lx.floor() as i32;
+        let py = ly.floor() as i32;
+        regions.iter().find_map(|&((x, y, w, h), target)| {
+            (px >= x && px < x + w && py >= y && py < y + h).then_some(target)
+        })
+    }
 
     #[derive(Clone, Debug)]
     struct OutputInfo {
@@ -182,7 +301,9 @@ mod linux {
         closed: bool,
         pointer: Option<WlPointer>,
         cursor_shapes: Option<WpCursorShapeManagerV1>,
-        close_clicked: bool,
+        pointer_pos: Option<(f64, f64)>,
+        clicked_pos: Option<(f64, f64)>,
+        released_buffers: Vec<u64>,
     }
 
     impl Default for State {
@@ -195,7 +316,9 @@ mod linux {
                 closed: false,
                 pointer: None,
                 cursor_shapes: None,
-                close_clicked: false,
+                pointer_pos: None,
+                clicked_pos: None,
+                released_buffers: Vec::new(),
             }
         }
     }
@@ -247,7 +370,7 @@ mod linux {
         }
     }
 
-    // The input region covers only the close button, so any press here is on it.
+    // The input region covers only the close buttons (status pill and cards).
     impl Dispatch<WlPointer, ()> for State {
         fn event(
             state: &mut Self,
@@ -258,18 +381,36 @@ mod linux {
             q: &QueueHandle<Self>,
         ) {
             match event {
-                wl_pointer::Event::Enter { serial, .. } => {
+                wl_pointer::Event::Enter {
+                    serial,
+                    surface_x,
+                    surface_y,
+                    ..
+                } => {
+                    state.pointer_pos = Some((surface_x, surface_y));
                     if let Some(shapes) = &state.cursor_shapes {
                         let device = shapes.get_pointer(pointer, q, ());
                         device.set_shape(serial, Shape::Pointer);
                         device.destroy();
                     }
                 }
+                wl_pointer::Event::Motion {
+                    surface_x,
+                    surface_y,
+                    ..
+                } => {
+                    state.pointer_pos = Some((surface_x, surface_y));
+                }
+                wl_pointer::Event::Leave { .. } => {
+                    state.pointer_pos = None;
+                }
                 wl_pointer::Event::Button {
                     button: BTN_LEFT,
                     state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                     ..
-                } => state.close_clicked = true,
+                } => {
+                    state.clicked_pos = state.pointer_pos;
+                }
                 _ => {}
             }
         }
@@ -358,17 +499,17 @@ mod linux {
         }
     }
 
-    impl Dispatch<WlBuffer, ()> for State {
+    impl Dispatch<WlBuffer, u64> for State {
         fn event(
-            _: &mut Self,
-            buffer: &WlBuffer,
+            state: &mut Self,
+            _: &WlBuffer,
             event: wl_buffer::Event,
-            _: &(),
+            &id: &u64,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
             if let wl_buffer::Event::Release = event {
-                buffer.destroy();
+                state.released_buffers.push(id);
             }
         }
     }
@@ -507,6 +648,14 @@ mod linux {
 
     const BTN_LEFT: u32 = 0x110;
     const FRAME_INTERVAL: Duration = Duration::from_millis(25);
+    const REOPEN_MIN_BACKOFF: Duration = Duration::from_secs(1);
+    const REOPEN_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+    enum ServeExit {
+        Shutdown,
+        Retarget(String, oneshot::Sender<Result<()>>),
+        Closed,
+    }
 
     pub struct Overlay {
         conn: Connection,
@@ -518,11 +667,14 @@ mod linux {
         viewport: Option<WpViewport>,
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
+        target: Option<OutputTarget>,
         ink: Ink,
         visible: bool,
         view: Option<View>,
         next_frame: Option<Instant>,
         scratch: Option<Pixmap>,
+        close_regions: Vec<((i32, i32, i32, i32), CloseTarget)>,
+        shm_pool: ShmPool<(WlBuffer, File)>,
     }
 
     pub fn layer_shell_version() -> Result<u32> {
@@ -565,11 +717,8 @@ mod linux {
         step.min(end).max(now + Duration::from_millis(1))
     }
 
-    // Each wl_shm frame gets a fresh file. Leave transparent blocks sparse and
-    // combine adjacent ink blocks into a single write.
+    // Leave transparent blocks sparse when writing into a fresh/zeroed shm file.
     fn write_animated_frame(file: &File, bgra: &[u8]) -> std::io::Result<()> {
-        use std::os::unix::fs::FileExt;
-
         const BLANK: &[u8] = &[0; 4096];
         file.set_len(bgra.len() as u64)?;
         let mut start = None;
@@ -587,8 +736,19 @@ mod linux {
         Ok(())
     }
 
+    fn write_zeroes_at(file: &File, len: usize) -> std::io::Result<()> {
+        const ZEROS: &[u8] = &[0; 65536];
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(ZEROS.len());
+            file.write_all_at(&ZEROS[..chunk], offset as u64)?;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn render_frame(
+    fn render_frame_into(
         ink: &Ink,
         scratch: &mut Option<Pixmap>,
         visible: bool,
@@ -597,11 +757,10 @@ mod linux {
         width: u32,
         height: u32,
         now: Instant,
-    ) -> Result<(File, Option<Instant>)> {
-        let mut file = match env::var_os("XDG_RUNTIME_DIR") {
-            Some(dir) => tempfile::tempfile_in(dir)?,
-            None => tempfile::tempfile()?,
-        };
+        file: &File,
+        backing: BackingState,
+    ) -> Result<(bool, Option<Instant>)> {
+        let byte_len = width as usize * height as usize * 4;
         if visible && !ink.is_empty() {
             let mut pixmap = match scratch.take() {
                 Some(mut existing) if existing.width() == width && existing.height() == height => {
@@ -618,19 +777,53 @@ mod linux {
                 None
             };
             pixmap_to_bgra_in_place(&mut pixmap);
-            if next_frame.is_some() {
-                write_animated_frame(&file, pixmap.data())?;
-                *scratch = Some(pixmap);
+            if next_frame.is_some() && backing != BackingState::Opaque {
+                write_animated_frame(file, pixmap.data())?;
             } else {
-                file.write_all(pixmap.data())?;
+                file.write_all_at(pixmap.data(), 0)?;
             }
-            Ok((file, next_frame))
+            *scratch = Some(pixmap);
+            Ok((false, next_frame))
         } else {
             *scratch = None;
-            // A fresh file reads as transparent ARGB without painting or copying pixels.
-            file.set_len(u64::from(width) * u64::from(height) * 4)?;
-            Ok((file, None))
+            match backing {
+                BackingState::Fresh => file.set_len(byte_len as u64)?,
+                BackingState::Transparent => {}
+                BackingState::Opaque => write_zeroes_at(file, byte_len)?,
+            }
+            Ok((true, None))
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame(
+        ink: &Ink,
+        scratch: &mut Option<Pixmap>,
+        visible: bool,
+        view: Option<View>,
+        previous_deadline: Option<Instant>,
+        width: u32,
+        height: u32,
+        now: Instant,
+    ) -> Result<(File, Option<Instant>)> {
+        let file = match env::var_os("XDG_RUNTIME_DIR") {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
+        let (_, next_frame) = render_frame_into(
+            ink,
+            scratch,
+            visible,
+            view,
+            previous_deadline,
+            width,
+            height,
+            now,
+            &file,
+            BackingState::Fresh,
+        )?;
+        Ok((file, next_frame))
     }
 
     impl Overlay {
@@ -700,6 +893,7 @@ mod linux {
             }
             let mut ink = Ink::with_typewriter(screen.width, screen.height, typewriter);
             ink.enable_status_close();
+            ink.enable_card_close();
             let mut overlay = Self {
                 conn,
                 queue,
@@ -710,11 +904,14 @@ mod linux {
                 viewport,
                 fractional,
                 shm,
+                target: target.cloned(),
                 ink,
                 visible,
                 view,
                 next_frame: None,
                 scratch: None,
+                close_regions: Vec::new(),
+                shm_pool: ShmPool::new(),
             };
             overlay.redraw(visible)?;
             overlay.queue.roundtrip(&mut overlay.state)?;
@@ -724,6 +921,12 @@ mod linux {
 
         pub fn set_text_areas(&mut self, views: &[View]) {
             self.ink.set_text_areas(views);
+        }
+
+        fn process_released_buffers(&mut self) {
+            for id in self.state.released_buffers.drain(..) {
+                self.shm_pool.mark_released(id, |(buf, _)| buf.destroy());
+            }
         }
 
         fn redraw_ink(&mut self) -> Result<()> {
@@ -741,41 +944,95 @@ mod linux {
                     && u64::from(logical_w) * u64::from(logical_h) <= 64 * 1024 * 1024,
                 "Invalid overlay dimensions"
             );
-            let (buf_w, buf_h) = if let Some(viewport) = &self.viewport {
+            let (buf_w, buf_h, display_scale) = if let Some(viewport) = &self.viewport {
                 viewport.set_destination(logical_w as i32, logical_h as i32);
-                scaled_buffer_size(logical_w, logical_h, self.state.scale_120)
+                let (bw, bh) = scaled_buffer_size(logical_w, logical_h, self.state.scale_120);
+                (bw, bh, (self.state.scale_120 as f32 / 120.0).max(1.0))
             } else {
-                (logical_w, logical_h)
+                (logical_w, logical_h, 1.0)
             };
             ensure!(
                 buf_w > 0 && buf_h > 0 && u64::from(buf_w) * u64::from(buf_h) <= 64 * 1024 * 1024,
                 "Invalid scaled overlay dimensions"
             );
+            self.ink.set_display_scale(display_scale);
             let (w, h) = (buf_w as i32, buf_h as i32);
-            let (file, next_frame) = render_frame(
-                &self.ink,
-                &mut self.scratch,
-                visible,
-                self.view,
-                self.next_frame,
-                buf_w,
-                buf_h,
-                Instant::now(),
-            )?;
             let stride = w * 4;
             let q = self.queue.handle();
+
+            self.close_regions.clear();
             let region = self.compositor.create_region(&q, ());
-            if visible && let Some(area) = self.ink.status_close_area(w, self.view)? {
-                let (x, y, width, height) =
-                    logical_area(area, (buf_w, buf_h), (logical_w, logical_h));
-                region.add(x, y, width, height);
+            if visible {
+                if let Some(area) = self.ink.status_close_area(w, self.view)? {
+                    let logical = logical_area(area, (buf_w, buf_h), (logical_w, logical_h));
+                    region.add(logical.0, logical.1, logical.2, logical.3);
+                    self.close_regions.push((logical, CloseTarget::Status));
+                }
+                for (area, target) in self.ink.card_close_areas(w, h, self.view) {
+                    let logical = logical_area(area, (buf_w, buf_h), (logical_w, logical_h));
+                    region.add(logical.0, logical.1, logical.2, logical.3);
+                    self.close_regions
+                        .push((logical, CloseTarget::Card(target)));
+                }
             }
             self.surface.set_input_region(Some(&region));
             region.destroy();
-            let pool = self.shm.create_pool(file.as_fd(), stride * h, &q, ());
-            let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &q, ());
-            pool.destroy();
-            self.surface.attach(Some(&buffer), 0, 0);
+
+            self.process_released_buffers();
+            self.shm_pool
+                .prepare_for_size(buf_w, buf_h, |(buf, _)| buf.destroy());
+            let now = Instant::now();
+            let next_frame = if let Some(idx) = self.shm_pool.idle_index(buf_w, buf_h) {
+                let slot = &mut self.shm_pool.slots[idx];
+                let backing = if slot.transparent {
+                    BackingState::Transparent
+                } else {
+                    BackingState::Opaque
+                };
+                let (transparent, next_frame) = render_frame_into(
+                    &self.ink,
+                    &mut self.scratch,
+                    visible,
+                    self.view,
+                    self.next_frame,
+                    buf_w,
+                    buf_h,
+                    now,
+                    &slot.buffer.1,
+                    backing,
+                )?;
+                slot.transparent = transparent;
+                slot.busy = true;
+                self.surface.attach(Some(&slot.buffer.0), 0, 0);
+                next_frame
+            } else {
+                let file = match env::var_os("XDG_RUNTIME_DIR") {
+                    Some(dir) => tempfile::tempfile_in(dir)?,
+                    None => tempfile::tempfile()?,
+                };
+                let (transparent, next_frame) = render_frame_into(
+                    &self.ink,
+                    &mut self.scratch,
+                    visible,
+                    self.view,
+                    self.next_frame,
+                    buf_w,
+                    buf_h,
+                    now,
+                    &file,
+                    BackingState::Fresh,
+                )?;
+                let id = self.shm_pool.next_id();
+                let pool = self.shm.create_pool(file.as_fd(), stride * h, &q, ());
+                let buffer =
+                    pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &q, id);
+                pool.destroy();
+                let (attached, _) =
+                    self.shm_pool
+                        .commit_new(id, buf_w, buf_h, transparent, (buffer, file));
+                self.surface.attach(Some(attached), 0, 0);
+                next_frame
+            };
             self.surface
                 .damage(0, 0, logical_w as i32, logical_h as i32);
             self.surface.commit();
@@ -792,42 +1049,256 @@ mod linux {
             mut requests: mpsc::Receiver<Request>,
             status_closed: &Notify,
         ) -> Result<()> {
-            // Keep the command queue across surfaces so every renderer clone follows the switch.
-            while let Some((name, reply)) = self.serve(&mut requests, status_closed).await? {
-                match Self::open(
-                    screen,
-                    Some(&OutputTarget::Name(name)),
-                    self.view,
-                    self.visible,
-                    self.ink.typewriter_enabled(),
-                ) {
-                    Ok(next) => {
-                        self = next;
-                        let _ = reply.send(Ok(()));
+            // Keep the command queue across surfaces so every renderer clone follows switches
+            // and transparently recovers after lockscreen/hotplug `Closed` events.
+            loop {
+                match self.serve(&mut requests, status_closed).await? {
+                    ServeExit::Shutdown => break,
+                    ServeExit::Retarget(name, reply) => {
+                        match Self::open(
+                            screen,
+                            Some(&OutputTarget::Name(name)),
+                            self.view,
+                            self.visible,
+                            self.ink.typewriter_enabled(),
+                        ) {
+                            Ok(next) => {
+                                self = next;
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                break;
+                            }
+                        }
                     }
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        break;
+                    ServeExit::Closed => {
+                        eprintln!(
+                            "[OVERLAY] Wayland layer surface closed by compositor; waiting to recover"
+                        );
+                        let Self {
+                            target,
+                            view,
+                            visible,
+                            ink,
+                            ..
+                        } = self;
+                        match Self::recover_after_close(
+                            screen,
+                            target,
+                            view,
+                            visible,
+                            ink,
+                            &mut requests,
+                        )
+                        .await
+                        {
+                            Some(next) => self = next,
+                            None => break,
+                        }
                     }
                 }
             }
             Ok(())
         }
 
+        async fn recover_after_close(
+            screen: Screen,
+            mut target: Option<OutputTarget>,
+            view: Option<View>,
+            mut visible: bool,
+            mut ink: Ink,
+            requests: &mut mpsc::Receiver<Request>,
+        ) -> Option<Self> {
+            let mut backoff = REOPEN_MIN_BACKOFF;
+            let mut last_attempt: Option<Instant> = None;
+
+            let try_reopen = |target: Option<&OutputTarget>,
+                              visible: bool,
+                              ink: &mut Ink,
+                              last_attempt: &mut Option<Instant>,
+                              backoff: &mut Duration,
+                              force: bool|
+             -> Option<Result<Self>> {
+                if !force
+                    && last_attempt.is_some_and(|prev| prev.elapsed() < REOPEN_MIN_BACKOFF)
+                {
+                    return None;
+                }
+                *last_attempt = Some(Instant::now());
+                match Self::open(screen, target, view, visible, ink.typewriter_enabled()) {
+                    Ok(mut next) => {
+                        std::mem::swap(&mut next.ink, ink);
+                        match next.redraw(visible) {
+                            Ok(()) => {
+                                *backoff = REOPEN_MIN_BACKOFF;
+                                eprintln!("[OVERLAY] Wayland layer surface recovered");
+                                Some(Ok(next))
+                            }
+                            Err(err) => {
+                                std::mem::swap(&mut next.ink, ink);
+                                *backoff = (*backoff * 2).min(REOPEN_MAX_BACKOFF);
+                                Some(Err(err))
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        *backoff = (*backoff * 2).min(REOPEN_MAX_BACKOFF);
+                        Some(Err(err))
+                    }
+                }
+            };
+
+            loop {
+                let retry_at = tokio::time::Instant::now() + backoff;
+                tokio::select! {
+                    _ = tokio::time::sleep_until(retry_at) => {
+                        if let Some(Ok(next)) = try_reopen(
+                            target.as_ref(),
+                            visible,
+                            &mut ink,
+                            &mut last_attempt,
+                            &mut backoff,
+                            true,
+                        ) {
+                            return Some(next);
+                        }
+                    }
+                    request = requests.recv() => {
+                        match request {
+                            None => return None,
+                            Some(Request::Retarget(name, reply)) => {
+                                target = Some(OutputTarget::Name(name));
+                                match try_reopen(
+                                    target.as_ref(),
+                                    visible,
+                                    &mut ink,
+                                    &mut last_attempt,
+                                    &mut backoff,
+                                    true,
+                                ) {
+                                    Some(Ok(next)) => {
+                                        let _ = reply.send(Ok(()));
+                                        return Some(next);
+                                    }
+                                    Some(Err(err)) => {
+                                        let _ = reply.send(Err(err));
+                                    }
+                                    None => {}
+                                }
+                            }
+                            Some(Request::Apply(cmd, reply)) => {
+                                let applied = ink.apply(&cmd).map(|cleared| crate::renderer::Applied { cleared, step: 0 });
+                                let recovered = if applied.is_ok() {
+                                    match try_reopen(
+                                        target.as_ref(),
+                                        visible,
+                                        &mut ink,
+                                        &mut last_attempt,
+                                        &mut backoff,
+                                        false,
+                                    ) {
+                                        Some(Ok(next)) => Some(next),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let _ = reply.send(applied);
+                                if let Some(next) = recovered {
+                                    return Some(next);
+                                }
+                            }
+                            Some(Request::Status(text, tone, reply)) => {
+                                ink.set_status(text, tone.tone());
+                                let recovered = match try_reopen(
+                                    target.as_ref(),
+                                    visible,
+                                    &mut ink,
+                                    &mut last_attempt,
+                                    &mut backoff,
+                                    false,
+                                ) {
+                                    Some(Ok(next)) => Some(next),
+                                    _ => None,
+                                };
+                                let _ = reply.send(Ok(()));
+                                if let Some(next) = recovered {
+                                    return Some(next);
+                                }
+                            }
+                            Some(Request::Visible(next_visible, reply)) => {
+                                visible = next_visible;
+                                let recovered = if visible {
+                                    match try_reopen(
+                                        target.as_ref(),
+                                        visible,
+                                        &mut ink,
+                                        &mut last_attempt,
+                                        &mut backoff,
+                                        false,
+                                    ) {
+                                        Some(Ok(next)) => Some(next),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let _ = reply.send(Ok(()));
+                                if let Some(next) = recovered {
+                                    return Some(next);
+                                }
+                            }
+                            Some(Request::Typewriter(enabled, reply)) => {
+                                ink.set_typewriter(enabled);
+                                let _ = reply.send(Ok(()));
+                            }
+                            Some(Request::Reset(reply)) => {
+                                ink.reset();
+                                visible = true;
+                                let _ = reply.send(Ok(()));
+                            }
+                            Some(Request::Frame(reply)) => {
+                                let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
+                            }
+                            Some(Request::RawFrame(reply)) => {
+                                let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         async fn serve(
             &mut self,
             requests: &mut mpsc::Receiver<Request>,
             status_closed: &Notify,
-        ) -> Result<Option<(String, oneshot::Sender<Result<()>>)>> {
+        ) -> Result<ServeExit> {
             let fd = self.conn.as_fd().try_clone_to_owned()?;
             // SAFETY: AsyncFd exclusively owns this duplicate for the entire registration.
             let socket = unsafe { AsyncFd::register(fd)? };
-            let next = loop {
+            let exit = loop {
                 self.queue.dispatch_pending(&mut self.state)?;
-                ensure!(!self.state.closed, "Overlay closed by the compositor");
-                if std::mem::take(&mut self.state.close_clicked) && self.ink.close_status() {
-                    status_closed.notify_one();
-                    self.redraw_ink()?;
+                self.process_released_buffers();
+                if self.state.closed {
+                    break ServeExit::Closed;
+                }
+                if let Some(pos) = self.state.clicked_pos.take() {
+                    match hit_close_region(&self.close_regions, pos) {
+                        Some(CloseTarget::Status) => {
+                            if self.ink.close_status() {
+                                status_closed.notify_one();
+                                self.redraw_ink()?;
+                            }
+                        }
+                        Some(CloseTarget::Card(target)) => {
+                            if self.ink.dismiss(target) {
+                                self.redraw_ink()?;
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 if self.state.resized {
                     self.redraw(self.visible)?;
@@ -857,12 +1328,11 @@ mod linux {
                     request = requests.recv() => {
                         drop(read);
                         match request {
-                            None => break None,
-                            Some(Request::Retarget(name,reply)) => break Some((name,reply)),
+                            None => break ServeExit::Shutdown,
+                            Some(Request::Retarget(name,reply)) => break ServeExit::Retarget(name, reply),
                             Some(Request::Typewriter(enabled, reply)) => {
                                 self.ink.set_typewriter(enabled);
                                 let result = if !enabled && self.next_frame.take().is_some() {
-                                    self.scratch = None;
                                     self.redraw_ink()
                                 } else {
                                     Ok(())
@@ -904,6 +1374,7 @@ mod linux {
                     }
                 }
             };
+            self.shm_pool.destroy_all(|(buf, _)| buf.destroy());
             if let Some(fs) = self.fractional.take() {
                 fs.destroy();
             }
@@ -912,12 +1383,12 @@ mod linux {
             }
             self.layer.destroy();
             self.surface.destroy();
-            if next.is_some() {
+            if matches!(exit, ServeExit::Retarget(..)) {
                 self.queue.roundtrip(&mut self.state)?;
             } else {
-                self.queue.flush()?;
+                let _ = self.queue.flush();
             }
-            Ok(next)
+            Ok(exit)
         }
     }
 
@@ -1017,7 +1488,7 @@ mod linux {
             assert!(hidden.iter().all(|&b| b == 0));
 
             let (file, next) = render_frame(&ink, &mut scratch, true, None, None, 64, 32, now)?;
-            assert!(next.is_none() && scratch.is_none());
+            assert!(next.is_none() && scratch.is_some());
             let shown = read_all(file)?;
             assert_eq!(shown.len(), 64 * 32 * 4);
             assert!(shown.iter().any(|&b| b != 0));
@@ -1140,7 +1611,7 @@ mod linux {
             let idx = (40 * 320 + 60) * 4;
             assert_eq!(resumed[idx + 3], 0);
 
-            // Settled frame drops timer and scratch and keeps the erased pixel transparent.
+            // Settled frame drops timer, retains scratch for static reuse, and keeps erased pixel transparent.
             let (settled_file, settled_next) = render_frame(
                 &ink,
                 &mut scratch,
@@ -1151,11 +1622,135 @@ mod linux {
                 120,
                 t0 + Duration::from_secs(5),
             )?;
-            assert!(settled_next.is_none() && scratch.is_none());
+            assert!(settled_next.is_none() && scratch.is_some());
             let settled = read_all(settled_file)?;
             assert_eq!(settled[idx + 3], 0);
             assert!(settled.iter().any(|&b| b != 0));
             Ok(())
+        }
+
+        #[test]
+        fn static_redraw_reuses_scratch_and_shm_pool_recycles_two_slots() -> Result<()> {
+            use std::io::{Read, Seek, SeekFrom};
+
+            let read_all = |file: &mut File| -> Result<Vec<u8>> {
+                file.seek(SeekFrom::Start(0))?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+
+            let now = Instant::now();
+            let mut scratch = None;
+            let mut ink = Ink::new(64, 32);
+            ink.apply(&serde_json::json!({
+                "type": "computer.ink",
+                "tool": "pen",
+                "color": "cyan",
+                "size": 6,
+                "points": ["8,8", "56,24"]
+            }))?;
+
+            let mut file = tempfile::tempfile()?;
+            let (transparent, next) = render_frame_into(
+                &ink,
+                &mut scratch,
+                true,
+                None,
+                None,
+                64,
+                32,
+                now,
+                &file,
+                BackingState::Fresh,
+            )?;
+            assert!(!transparent && next.is_none());
+            let first_ptr = scratch.as_ref().unwrap().data().as_ptr();
+
+            // Second static render at the same dimensions reuses the exact Pixmap allocation.
+            let (transparent2, next2) = render_frame_into(
+                &ink,
+                &mut scratch,
+                true,
+                None,
+                None,
+                64,
+                32,
+                now,
+                &file,
+                BackingState::Opaque,
+            )?;
+            assert!(!transparent2 && next2.is_none());
+            assert_eq!(scratch.as_ref().unwrap().data().as_ptr(), first_ptr);
+
+            // Clearing an opaque reused file zeroes all bytes without shrinking the file.
+            ink.reset();
+            let (transparent3, _) = render_frame_into(
+                &ink,
+                &mut scratch,
+                true,
+                None,
+                None,
+                64,
+                32,
+                now,
+                &file,
+                BackingState::Opaque,
+            )?;
+            assert!(transparent3 && scratch.is_none());
+            let cleared = read_all(&mut file)?;
+            assert_eq!(cleared.len(), 64 * 32 * 4);
+            assert!(cleared.iter().all(|&b| b == 0));
+
+            // Pool manages up to 2 reusable slots, retires overflow and mismatched dimensions on release.
+            let mut pool: ShmPool<u64> = ShmPool::new();
+            let mut destroyed = Vec::new();
+
+            let id1 = pool.next_id();
+            pool.commit_new(id1, 64, 32, false, id1);
+            assert_eq!(pool.idle_index(64, 32), None);
+
+            let id2 = pool.next_id();
+            pool.commit_new(id2, 64, 32, false, id2);
+            assert_eq!(pool.slots.len(), 2);
+
+            // Both slots busy -> 3rd buffer goes to retired list and destroys upon Release.
+            let id3 = pool.next_id();
+            pool.commit_new(id3, 64, 32, false, id3);
+            assert_eq!(pool.slots.len(), 2);
+            assert_eq!(pool.retired.len(), 1);
+            pool.mark_released(id3, |b| destroyed.push(b));
+            assert_eq!(destroyed, [id3]);
+
+            // Releasing slot 1 makes it immediately reusable without allocating.
+            pool.mark_released(id1, |b| destroyed.push(b));
+            assert_eq!(pool.idle_index(64, 32), Some(0));
+
+            // Resizing destroys idle slot 1 immediately and defers busy slot 2 until Release.
+            pool.prepare_for_size(128, 64, |b| destroyed.push(b));
+            assert_eq!(destroyed, [id3, id1]);
+            assert!(pool.slots.is_empty());
+            pool.mark_released(id2, |b| destroyed.push(b));
+            assert_eq!(destroyed, [id3, id1, id2]);
+            Ok(())
+        }
+
+        #[test]
+        fn close_region_hit_prefers_status_over_cards_and_ignores_outside_clicks() {
+            let regions = [
+                ((700, 76, 52, 49), CloseTarget::Status),
+                ((710, 80, 24, 24), CloseTarget::Card(DismissTarget::Item(1))),
+                ((200, 140, 24, 24), CloseTarget::Card(DismissTarget::Item(0))),
+            ];
+            assert_eq!(
+                hit_close_region(&regions, (715.5, 90.2)),
+                Some(CloseTarget::Status)
+            );
+            assert_eq!(
+                hit_close_region(&regions, (212.0, 152.0)),
+                Some(CloseTarget::Card(DismissTarget::Item(0)))
+            );
+            assert_eq!(hit_close_region(&regions, (50.0, 50.0)), None);
         }
     }
 }
