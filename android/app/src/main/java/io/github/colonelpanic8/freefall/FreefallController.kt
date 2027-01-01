@@ -32,6 +32,15 @@ import io.github.colonelpanic8.freefall.control.ShizukuRouteTracker
 import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.TtsMode
+import io.github.colonelpanic8.freefall.mcp.McpExecutionPolicy
+import io.github.colonelpanic8.freefall.mcp.McpHostInfo
+import io.github.colonelpanic8.freefall.mcp.McpHttpServer
+import io.github.colonelpanic8.freefall.mcp.McpRunMode
+import io.github.colonelpanic8.freefall.mcp.McpRunRequest
+import io.github.colonelpanic8.freefall.mcp.McpServerState
+import io.github.colonelpanic8.freefall.mcp.McpSessionCoordinator
+import io.github.colonelpanic8.freefall.mcp.McpSessionLauncher
+import io.github.colonelpanic8.freefall.mcp.OpenedMcpSession
 import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
@@ -72,6 +81,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.net.DatagramSocket
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class SessionMode {
     SCREEN_SHARE,
@@ -168,6 +178,7 @@ class FreefallController(
     val shizukuHost: ShizukuControlHost?,
     private val webRtcFactory: ScreenWebRtcFactory,
     val backgroundSince: StateFlow<Long?>,
+    private val moveToBackground: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val portalHttp by lazy { OkHttpClient() }
@@ -200,6 +211,57 @@ class FreefallController(
     private val mutableVirtualPreview = MutableStateFlow<VirtualPreviewFrame?>(null)
     val virtualPreview: StateFlow<VirtualPreviewFrame?> = mutableVirtualPreview.asStateFlow()
 
+    private val mutableMcpServerState = MutableStateFlow(McpServerState())
+    val mcpServerState: StateFlow<McpServerState> = mutableMcpServerState.asStateFlow()
+
+    private val mcpActiveCount = AtomicInteger(0)
+    private var mcpServer: McpHttpServer? = null
+    private val mcpServerLock = Any()
+
+    private val mcpCoordinator: McpSessionCoordinator by lazy {
+        McpSessionCoordinator(
+            scope = scope,
+            launcher =
+                object : McpSessionLauncher {
+                    override fun isBusyExternally(): Boolean = mutableSession.value.active
+
+                    override fun stopExternalSession(): Boolean {
+                        val active = current ?: return false
+                        scope.launch { stopAttempt(active, "Stopped via MCP") }
+                        return true
+                    }
+
+                    override fun statusInfo(): McpHostInfo {
+                        val manufacturer = Build.MANUFACTURER.orEmpty().trim()
+                        val model = Build.MODEL.orEmpty().trim()
+                        val deviceName =
+                            when {
+                                model.startsWith(manufacturer, ignoreCase = true) && model.isNotEmpty() -> model
+                                manufacturer.isNotEmpty() && model.isNotEmpty() -> "$manufacturer $model"
+                                model.isNotEmpty() -> model
+                                else -> "Android"
+                            }
+                        val control = mutableScreenControl.value
+                        return McpHostInfo(
+                            version = BuildConfig.VERSION_NAME,
+                            signedIn = accountStore.signedIn,
+                            screenControlReady = control.ready,
+                            activeRoute = control.activeRoute?.id,
+                            overlayGranted = overlayPermissionGranted(app),
+                            device = deviceName,
+                            androidSdk = Build.VERSION.SDK_INT,
+                        )
+                    }
+
+                    override suspend fun openSession(
+                        request: McpRunRequest,
+                        policy: McpExecutionPolicy,
+                    ): OpenedMcpSession = openMcpSession(request)
+                },
+            log = { level, message -> AppLog.add(level, "FreefallMcp", message) },
+        )
+    }
+
     val account: StateFlow<ChatGptAccount?> = accountStore.account
     val signInState: StateFlow<SignInState> = signInHelper.state
     val selectedTv: PairedTv? get() = tvStore.find(settings.current.tvTarget)
@@ -221,6 +283,86 @@ class FreefallController(
         val cues = AssistantCueTracker()
         val player = AssistantCuePlayer()
         scope.launch { mutableSession.collect { state -> cues.next(state)?.let(player::play) } }
+        syncMcpServer()
+    }
+
+    fun setMcpServerEnabled(enabled: Boolean) {
+        settings.setMcpServerEnabled(enabled)
+        syncMcpServer()
+    }
+
+    fun setMcpServerPort(port: Int) {
+        settings.setMcpServerPort(port)
+        syncMcpServer()
+    }
+
+    fun setMcpAllowLan(enabled: Boolean) {
+        settings.setMcpAllowLan(enabled)
+        syncMcpServer()
+    }
+
+    fun setMcpToken(token: String) {
+        settings.setMcpToken(token)
+        if (token.isBlank() && settings.current.mcpAllowLan) {
+            settings.setMcpAllowLan(false)
+        }
+        syncMcpServer()
+    }
+
+    fun regenerateMcpToken(): String {
+        val token = settings.generateMcpToken()
+        syncMcpServer()
+        return token
+    }
+
+    fun syncMcpServer() {
+        val snapshot = settings.current
+        synchronized(mcpServerLock) {
+            mcpServer?.close()
+            mcpServer = null
+            if (!snapshot.mcpServerEnabled) {
+                mutableMcpServerState.value =
+                    McpServerState(
+                        running = false,
+                        bindAddress = if (snapshot.mcpAllowLan) McpHttpServer.LAN_ADDRESS else McpHttpServer.LOOPBACK_ADDRESS,
+                        port = snapshot.mcpServerPort,
+                        authRequired = snapshot.mcpAllowLan || snapshot.hasMcpToken,
+                    )
+                return
+            }
+            val bindAddress = if (snapshot.mcpAllowLan) McpHttpServer.LAN_ADDRESS else McpHttpServer.LOOPBACK_ADDRESS
+            val server =
+                McpHttpServer(
+                    bindAddress = bindAddress,
+                    requestedPort = snapshot.mcpServerPort,
+                    tokenProvider = settings::mcpToken,
+                    coordinator = mcpCoordinator,
+                    log = { level, message -> AppLog.add(level, "FreefallMcp", message) },
+                )
+            try {
+                server.start()
+                mcpServer = server
+                mutableMcpServerState.value =
+                    McpServerState(
+                        running = true,
+                        bindAddress = server.bindAddress,
+                        port = server.boundPort,
+                        authRequired = server.authRequired,
+                    )
+            } catch (error: Exception) {
+                server.close()
+                val detail = error.message ?: error.javaClass.simpleName
+                AppLog.w(TAG, "Failed to start MCP control server: $detail")
+                mutableMcpServerState.value =
+                    McpServerState(
+                        running = false,
+                        bindAddress = bindAddress,
+                        port = snapshot.mcpServerPort,
+                        authRequired = snapshot.mcpAllowLan || snapshot.hasMcpToken,
+                        error = detail,
+                    )
+            }
+        }
     }
 
     fun refreshScreenControl() {
@@ -708,7 +850,7 @@ class FreefallController(
         current?.let { stopAttempt(it, reason) }
     }
 
-    fun isSessionActive(): Boolean = mutableSession.value.active
+    fun isSessionActive(): Boolean = mutableSession.value.active || mcpActiveCount.get() > 0
 
     fun wantsMicrophone(): Boolean = wantsPhoneMicrophone() && hasMicPermission() && mutableSession.value.active
 
@@ -945,6 +1087,135 @@ class FreefallController(
                 }
             },
         )
+    }
+
+    private suspend fun openMcpSession(request: McpRunRequest): OpenedMcpSession {
+        if (!accountStore.signedIn) {
+            throw SkydiveFailure("Sign in to ChatGPT in Freefall before running MCP commands.")
+        }
+        val currentSettings = settings.current
+        val useVirtual =
+            request.mode != McpRunMode.ANNOTATE &&
+                currentSettings.virtualDisplay &&
+                virtualDisplaySupported
+        if (useVirtual && !lockedOperationAllowed()) {
+            throw SkydiveFailure(LOCKED_SETUP)
+        }
+        val attemptId = SystemClock.elapsedRealtimeNanos()
+        val display = if (useVirtual) shizukuHost?.VirtualControl(attemptId, currentSettings.allowLockedAssistant) else null
+        mcpActiveCount.incrementAndGet()
+        var startedService = false
+        try {
+            val binding =
+                withContext(Dispatchers.Main.immediate) {
+                    FreefallService.ensureStarted(app, attemptId)
+                }
+            if (binding.coverage == ServiceCoverage.NONE) {
+                throw SkydiveFailure("Android did not allow Freefall to run in the background for MCP.")
+            }
+            startedService = true
+            if (!useVirtual && backgroundSince.value == null) {
+                withContext(Dispatchers.Main.immediate) { moveToBackground() }
+            }
+            val routes =
+                if (useVirtual) {
+                    val vd = checkNotNull(display)
+                    listOf(
+                        ScreenRoute(
+                            name = "shizuku-virtual",
+                            transport = vd,
+                            capture = vd::frame,
+                            supportsPinch = true,
+                            detached = true,
+                            prepare = vd::open,
+                            release = vd::close,
+                        ),
+                    )
+                } else {
+                    currentSettings.backends.mapNotNull { name ->
+                        if (name == "portal") {
+                            ScreenRoute(name, portalClient(), ::portalProblem)
+                        } else {
+                            val host = shizukuHost ?: return@mapNotNull null
+                            ScreenRoute(
+                                name = name,
+                                transport = host.asTransport(),
+                                capture = host::videoFrame,
+                                supportsPinch = true,
+                                prepare = host::prepareForSession,
+                            )
+                        }
+                    }
+                }
+            if (routes.isEmpty()) {
+                throw SkydiveFailure("No screen control route is available on this device.")
+            }
+            val allowOverlay = request.mode != McpRunMode.INSPECT
+            val signaling =
+                SkydiveSignaling(
+                    access = SubscriptionAccess(accountStore),
+                    effort = currentSettings.effort,
+                    replies =
+                        if (allowOverlay && !useVirtual && overlayPermissionGranted(app)) {
+                            SkydiveSignaling.Replies.OVERLAY
+                        } else {
+                            SkydiveSignaling.Replies.IN_APP
+                        },
+                    virtualDisplay = useVirtual,
+                    ttsReplies = false,
+                    customInstructions = currentSettings.customInstructions,
+                    mcpMode = request.mode,
+                )
+            val budget =
+                StartupBudget(
+                    SystemClock::elapsedRealtime,
+                    { stage, elapsed ->
+                        AppLog.i(TAG, "MCP session $attemptId +${elapsed}ms $stage")
+                    },
+                )
+            val session =
+                AndroidSkydiveSession(
+                    context = app,
+                    factory = webRtcFactory,
+                    signaler = signaling,
+                    budget = budget,
+                    routes = routes,
+                    settings = settings,
+                    backgroundSince = backgroundSince,
+                    forceTts = false,
+                    allowTts = false,
+                    allowOverlay = allowOverlay,
+                    showHud = false,
+                    microphone = { "MCP sessions do not use the microphone." },
+                    unavailable = {
+                        when {
+                            useVirtual && !lockedOperationAllowed() -> LOCKED_SETUP
+                            !accountStore.signedIn -> "Freefall stopped because you signed out of ChatGPT."
+                            else -> null
+                        }
+                    },
+                )
+            val released = AtomicInteger(0)
+            return OpenedMcpSession(
+                session = session,
+                retainInk = { session.detachInkOverlay() },
+                onClosed = {
+                    if (released.compareAndSet(0, 1)) {
+                        mcpActiveCount.decrementAndGet()
+                        scope.launch {
+                            FreefallService.stop(app, attemptId)
+                            refreshScreenControl()
+                        }
+                    }
+                },
+            )
+        } catch (error: Exception) {
+            mcpActiveCount.decrementAndGet()
+            if (startedService) {
+                scope.launch { FreefallService.stop(app, attemptId) }
+            }
+            throw error
+        }
     }
 
     /** Sends multicast over Wi-Fi or Ethernet even when a VPN or mobile data is the default network. */

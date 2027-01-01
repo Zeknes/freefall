@@ -1,5 +1,7 @@
 package io.github.colonelpanic8.freefall.skydive
 
+import io.github.colonelpanic8.freefall.mcp.McpRunMode
+
 /** Prompt context sent to Skydive describing the controlled screen and reply channel. */
 object SkydivePrompts {
     const val LIVE_BASE =
@@ -110,6 +112,22 @@ object SkydivePrompts {
         "The user saved these standing instructions in Freefall for every session. Follow them when " +
             "they apply:"
 
+    const val MCP_INSPECT =
+        "MCP mode: INSPECT (read-only). Do NOT tap, long press, drag, scroll, type, press keys, or draw " +
+            "shapes on screen; all input and shape drawing commands are blocked. Inspect the live screen, " +
+            "answer the goal concisely via a single text1 ink reply (captured as text without drawing on " +
+            "screen), and immediately call computer.stop."
+
+    const val MCP_ANNOTATE =
+        "MCP mode: ANNOTATE (transparent overlay only). Do NOT tap, long press, drag, scroll, type, or " +
+            "press keys; all touch and keyboard input commands are blocked. Draw clear visual annotations " +
+            "(pen/boxes/arrows) and/or a concise text1 reply on the transparent overlay to address the goal, " +
+            "then immediately call computer.stop."
+
+    const val MCP_OPERATE =
+        "MCP mode: OPERATE. Complete the goal on this Android device safely and efficiently. When finished " +
+            "or blocked, report a concise summary via text1 ink and immediately call computer.stop."
+
     fun context(
         display: SkydiveDisplay,
         replies: SkydiveSignaling.Replies,
@@ -121,6 +139,7 @@ object SkydivePrompts {
         television: Boolean = false,
         hasInitialPrompt: Boolean = false,
         tvToasts: Boolean = true,
+        mcpMode: McpRunMode? = null,
     ): String {
         var base =
             (if (television) LIVE_TELEVISION else LIVE_BASE)
@@ -155,6 +174,12 @@ object SkydivePrompts {
             add(if (ttsReplies) LIVE_TTS_REPLIES else "The user cannot hear you. Only on-screen replies are available.")
             add(replyInstruction)
             if (supportsPinch) add(LIVE_PINCH)
+            when (mcpMode) {
+                McpRunMode.INSPECT -> add(MCP_INSPECT)
+                McpRunMode.ANNOTATE -> add(MCP_ANNOTATE)
+                McpRunMode.OPERATE -> add(MCP_OPERATE)
+                null -> Unit
+            }
             val instructions = customInstructions.trim()
             if (instructions.isNotEmpty()) add("\n$LIVE_CUSTOM_INSTRUCTIONS\n$instructions")
         }.joinToString("\n")

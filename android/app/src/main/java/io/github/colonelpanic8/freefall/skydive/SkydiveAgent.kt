@@ -3,6 +3,12 @@ package io.github.colonelpanic8.freefall.skydive
 import io.github.colonelpanic8.freefall.auth.obj
 import io.github.colonelpanic8.freefall.auth.str
 import io.github.colonelpanic8.freefall.data.LogLevel
+import io.github.colonelpanic8.freefall.mcp.McpActionRecord
+import io.github.colonelpanic8.freefall.mcp.McpCommandDecision
+import io.github.colonelpanic8.freefall.mcp.McpExecutionPolicy
+import io.github.colonelpanic8.freefall.mcp.McpPendingConfirmation
+import io.github.colonelpanic8.freefall.mcp.McpRunMode
+import io.github.colonelpanic8.freefall.mcp.evaluateMcpCommandPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -99,6 +105,7 @@ class SkydiveAgent(
     private val session: SkydiveSession,
     private val nanoTime: () -> Long = System::nanoTime,
     private val log: (LogLevel, String) -> Unit = { _, _ -> },
+    private val mcpPolicy: McpExecutionPolicy? = null,
 ) {
     private val control = Any()
 
@@ -413,8 +420,33 @@ class SkydiveAgent(
 
             "computer.safety.finished" -> {
                 checking = false
-                if (event.str("outcome") == "blocked") {
+                val outcome = event.str("outcome")
+                if (outcome == "blocked") {
                     progress(SessionPhase.LISTENING, "OpenAI blocked an action. Session kept open.")
+                } else if (
+                    mcpPolicy != null &&
+                    mcpPolicy.mode == McpRunMode.OPERATE &&
+                    !mcpPolicy.autoConfirm &&
+                    (outcome == "needs_confirmation" || outcome == "confirmation_required")
+                ) {
+                    val req =
+                        McpPendingConfirmation(
+                            commandId = "safety:" + UUID.randomUUID().toString().replace("-", ""),
+                            title = "Safety confirmation ($outcome)",
+                            detail = event.str("reason") ?: event.str("message"),
+                        )
+                    val approved = mcpPolicy.requestConfirmation(req)
+                    if (!approved) {
+                        mcpPolicy.onActionExecuted(
+                            McpActionRecord(
+                                commandType = "computer.safety",
+                                summary = req.title,
+                                succeeded = false,
+                                error = "Confirmation denied",
+                            ),
+                        )
+                        return result(SessionOutcome.COMPLETED, "Stopped after confirmation was denied.")
+                    }
                 }
             }
 
@@ -423,15 +455,19 @@ class SkydiveAgent(
             }
 
             "annotations.clear" -> {
-                session.draw(commands.clearInk().ink)
+                if (mcpPolicy == null || mcpPolicy.mode != McpRunMode.INSPECT) {
+                    session.draw(commands.clearInk().ink)
+                    mcpPolicy?.onInkChanged(false)
+                }
             }
 
             "computer.label.updated" -> {
                 val text = event.displayText() ?: event.obj("label")?.displayText()
                 if (text != null) serviceLabels++
-                if (session.overlayProblem == null) session.showLabel(text)
+                if (mcpPolicy?.mode != McpRunMode.INSPECT && session.overlayProblem == null) session.showLabel(text)
                 if (answers == 0 && text != null) {
                     latestReply = text
+                    mcpPolicy?.onReply(text)
                     session.showReply(text)
                 }
                 spoken(text)
@@ -489,6 +525,7 @@ class SkydiveAgent(
                     }
             var refusal: Refusal? = null
             var rejection: String? = null
+            var receiptCode: String? = null
             var waited = false
             val began = nanoTime()
             var output: String? = null
@@ -500,57 +537,141 @@ class SkydiveAgent(
             val current =
                 when {
                     type == "computer.stop" || type == "computer.hangup" -> true
+                    type == "computer.confirm" && mcpPolicy != null -> !broken
                     drawing -> visibleSince != null || command.displayText() != null || session.overlayProblem == null
                     else -> !broken && ready && !stale
                 }
             if (current && !checking && pending.isEmpty() && sentRevision == revision && !interrupted) {
                 try {
                     val action = commands.parse(command)
-                    succeeded = true
-                    when (action) {
-                        is ScreenCommand.Draw -> {
-                            deliver(action.ink)
+                    val decision =
+                        mcpPolicy?.let { policy ->
+                            val isReply = (action as? ScreenCommand.Draw)?.ink?.let { (it as? SkydiveInk.Mark)?.label != null } == true
+                            evaluateMcpCommandPolicy(
+                                mode = policy.mode,
+                                commandType = type,
+                                drawing = drawing,
+                                reply = isReply,
+                                hasOverlay = session.overlayProblem == null,
+                            )
+                        } ?: McpCommandDecision.Execute
+                    when (decision) {
+                        is McpCommandDecision.Deny -> {
+                            succeeded = false
+                            rejection = decision.reason
+                            receiptCode = "mcp_mode_blocked"
+                            mcpPolicy?.onActionExecuted(
+                                McpActionRecord(
+                                    commandType = type,
+                                    summary = summary(type, command),
+                                    succeeded = false,
+                                    error = decision.reason,
+                                    durationMs = (nanoTime() - began) / 1_000_000,
+                                ),
+                            )
                         }
 
-                        is ScreenCommand.Input -> {
-                            commands.pointer?.let { session.moveCursor(it.x, it.y) }
-                            repeat(action.count) {
-                                if (succeeded) succeeded = perform(action, type, visibleSince)
+                        McpCommandDecision.CaptureReplyOnly -> {
+                            val mark = (action as? ScreenCommand.Draw)?.ink as? SkydiveInk.Mark
+                            mark?.label?.let { label ->
+                                answers++
+                                latestReply = label
+                                mcpPolicy?.onReply(label)
                             }
-                            if (!succeeded) refusal = refusal(stale = true)
+                            succeeded = true
                         }
 
-                        is ScreenCommand.Wait -> {
-                            waited = true
-                            val polling = type == "computer.sleep" && lastPhase.notice != null
-                            if (!polling) progress(SessionPhase.ACTING, "Waiting…")
-                            val correction = withTimeoutOrNull(action.millis) { corrections.receive() }
-                            if (correction != null) {
-                                steer(correction)
-                                succeeded = false
-                                refusal = Refusal.NEW_USER_MESSAGE_PENDING
-                            } else if (!polling) {
-                                progress(SessionPhase.LISTENING, idle)
+                        McpCommandDecision.Execute -> {
+                            succeeded = true
+                            when (action) {
+                                is ScreenCommand.Draw -> {
+                                    deliver(action.ink)
+                                }
+
+                                is ScreenCommand.Input -> {
+                                    commands.pointer?.let { session.moveCursor(it.x, it.y) }
+                                    repeat(action.count) {
+                                        if (succeeded) succeeded = perform(action, type, visibleSince)
+                                    }
+                                    if (!succeeded) refusal = refusal(stale = true)
+                                    mcpPolicy?.onActionExecuted(
+                                        McpActionRecord(
+                                            commandType = type,
+                                            summary = action.detail,
+                                            succeeded = succeeded,
+                                            error = if (succeeded) null else (rejection ?: refusal?.message),
+                                            durationMs = (nanoTime() - began) / 1_000_000,
+                                        ),
+                                    )
+                                }
+
+                                is ScreenCommand.Confirm -> {
+                                    if (mcpPolicy != null && !mcpPolicy.autoConfirm) {
+                                        val approved =
+                                            mcpPolicy.requestConfirmation(
+                                                McpPendingConfirmation(
+                                                    commandId = id,
+                                                    title = action.title,
+                                                    detail = action.detail,
+                                                ),
+                                            )
+                                        succeeded = approved
+                                        if (!approved) {
+                                            rejection = "Confirmation denied"
+                                            receiptCode = "confirmation_denied"
+                                        }
+                                        mcpPolicy.onActionExecuted(
+                                            McpActionRecord(
+                                                commandType = type,
+                                                summary = action.title,
+                                                succeeded = approved,
+                                                error = if (approved) null else "Confirmation denied",
+                                                durationMs = (nanoTime() - began) / 1_000_000,
+                                            ),
+                                        )
+                                    }
+                                }
+
+                                is ScreenCommand.Wait -> {
+                                    waited = true
+                                    val polling = type == "computer.sleep" && lastPhase.notice != null
+                                    if (!polling) progress(SessionPhase.ACTING, "Waiting…")
+                                    val correction = withTimeoutOrNull(action.millis) { corrections.receive() }
+                                    if (correction != null) {
+                                        steer(correction)
+                                        succeeded = false
+                                        refusal = Refusal.NEW_USER_MESSAGE_PENDING
+                                    } else if (!polling) {
+                                        progress(SessionPhase.LISTENING, idle)
+                                    }
+                                }
+
+                                ScreenCommand.Move -> {
+                                    commands.pointer?.let { session.moveCursor(it.x, it.y) }
+                                }
+
+                                ScreenCommand.Inspect -> {
+                                    output = commands.pointer?.let { "Android (${it.x}, ${it.y})" } ?: "Android"
+                                }
+
+                                ScreenCommand.Finished -> {
+                                    commands.releaseModifiers()
+                                    commands.discardDrag()
+                                    if (mcpPolicy != null) {
+                                        terminal = result(SessionOutcome.COMPLETED, "Completed after $inputSummary.")
+                                    } else {
+                                        progress(
+                                            SessionPhase.TURN_ENDED,
+                                            "Skydive ended its turn. You can send a follow-up in this session.",
+                                        )
+                                    }
+                                }
+
+                                ScreenCommand.Hangup -> {
+                                    hangup = true
+                                    terminal = result(SessionOutcome.COMPLETED, "Skydive ended the session after $inputSummary.")
+                                }
                             }
-                        }
-
-                        ScreenCommand.Move -> {
-                            commands.pointer?.let { session.moveCursor(it.x, it.y) }
-                        }
-
-                        ScreenCommand.Inspect -> {
-                            output = commands.pointer?.let { "Android (${it.x}, ${it.y})" } ?: "Android"
-                        }
-
-                        ScreenCommand.Finished -> {
-                            commands.releaseModifiers()
-                            commands.discardDrag()
-                            progress(SessionPhase.TURN_ENDED, "Skydive ended its turn. You can send a follow-up in this session.")
-                        }
-
-                        ScreenCommand.Hangup -> {
-                            hangup = true
-                            terminal = result(SessionOutcome.COMPLETED, "Skydive ended the session after $inputSummary.")
                         }
                     }
                 } catch (error: SkydiveFailure) {
@@ -585,7 +706,7 @@ class SkydiveAgent(
                 if (!broken) refused(type, refusal)
             }
             if (!succeeded) {
-                broken = true
+                if (receiptCode != "mcp_mode_blocked") broken = true
                 val reason = rejection ?: refusal?.message ?: "it could not be performed"
                 log(LogLevel.WARNING, "${summary(type, command)} did not run: $reason")
             } else if (!waited) {
@@ -599,7 +720,7 @@ class SkydiveAgent(
                     if (succeeded) {
                         output?.let { put("output", it) }
                     } else {
-                        put("code", refusal?.code ?: "execution_failed")
+                        put("code", receiptCode ?: refusal?.code ?: "execution_failed")
                     }
                 }
             acknowledged[id] = receipt
@@ -658,6 +779,7 @@ class SkydiveAgent(
         mark?.label?.let {
             answers++
             latestReply = it
+            mcpPolicy?.onReply(it)
             session.showReply(it)
             session.showAnswer(it)
             spoken(it)
@@ -669,7 +791,12 @@ class SkydiveAgent(
             }
         }
         session.draw(ink)?.let { throw SkydiveRejected(it) }
-        if (mark != null) drawings++
+        if (ink == SkydiveInk.Clear) {
+            mcpPolicy?.onInkChanged(false)
+        } else if (mark != null) {
+            drawings++
+            if (!mark.erase) mcpPolicy?.onInkChanged(true)
+        }
     }
 
     private suspend fun perform(

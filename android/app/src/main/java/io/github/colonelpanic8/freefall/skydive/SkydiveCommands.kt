@@ -42,6 +42,11 @@ internal sealed interface ScreenCommand {
     data object Hangup : ScreenCommand
 
     data object Inspect : ScreenCommand
+
+    data class Confirm(
+        val title: String,
+        val detail: String? = null,
+    ) : ScreenCommand
 }
 
 /**
@@ -233,7 +238,11 @@ internal class SkydiveCommands(
                 }
 
                 "computer.confirm" -> {
-                    ScreenCommand.Move
+                    val title = str("title") ?: str("message") ?: str("action") ?: "Confirm action"
+                    val detail =
+                        (str("detail") ?: str("description") ?: str("reason"))
+                            ?.takeIf { it.isNotBlank() && it != title }
+                    ScreenCommand.Confirm(title = title, detail = detail)
                 }
 
                 else -> {

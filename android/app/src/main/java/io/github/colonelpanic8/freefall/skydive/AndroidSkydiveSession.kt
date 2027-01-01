@@ -11,6 +11,8 @@ import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
@@ -29,6 +31,7 @@ import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.TtsMode
+import io.github.colonelpanic8.freefall.mcp.RetainedOverlayHandle
 import io.github.colonelpanic8.freefall.skydive.overlay.FreefallHudOverlay
 import io.github.colonelpanic8.freefall.skydive.overlay.HudActions
 import io.github.colonelpanic8.freefall.skydive.overlay.HudTone
@@ -90,6 +93,9 @@ internal class AndroidSkydiveSession(
     private val settings: FreefallSettings,
     private val backgroundSince: StateFlow<Long?> = MutableStateFlow(0L),
     private val forceTts: Boolean = false,
+    private val allowTts: Boolean = true,
+    private val allowOverlay: Boolean = true,
+    private val showHud: Boolean = true,
     private val headset: HeadsetRequest? = null,
     /** Set when a watch started the session. It supplies the microphone and presents every reply. */
     private val watch: WatchMicrophone? = null,
@@ -178,6 +184,7 @@ internal class AndroidSkydiveSession(
     override val overlayProblem: String?
         get() =
             when {
+                !allowOverlay -> "overlay is disabled for this session"
                 television -> "drawings cannot be shown on the TV"
                 isDetached -> "Freefall is running on a virtual display"
                 backgroundSince.value == null -> "Freefall is open"
@@ -267,11 +274,29 @@ internal class AndroidSkydiveSession(
 
     private fun shouldSpeakReply(): Boolean =
         when {
+            !allowTts -> false
             watch != null -> false
             forceTts -> true
             settings.current.ttsMode == TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
             else -> settings.current.ttsMode == TtsMode.ALWAYS
         }
+
+    fun detachInkOverlay(): RetainedOverlayHandle? {
+        if (Build.VERSION.SDK_INT < 26) return null
+        val layer = inkOverlay ?: return null
+        if (!layer.hasMarks) return null
+        inkOverlay = null
+        val mainHandler = Handler(Looper.getMainLooper())
+        return object : RetainedOverlayHandle {
+            override fun clear() {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    layer.close()
+                } else {
+                    mainHandler.post { layer.close() }
+                }
+            }
+        }
+    }
 
     private fun hideOverlays(keepBanner: Boolean = false) {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -607,7 +632,7 @@ internal class AndroidSkydiveSession(
     }
 
     private fun ensureHudOverlay(): FreefallHudOverlay? {
-        if (Build.VERSION.SDK_INT < 26 || overlayProblem != null || !settings.current.floatingPill) return null
+        if (!showHud || Build.VERSION.SDK_INT < 26 || overlayProblem != null || !settings.current.floatingPill) return null
         return hudOverlay ?: FreefallHudOverlay(
             context = app,
             actions = hudActions,

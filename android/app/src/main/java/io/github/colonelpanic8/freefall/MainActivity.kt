@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
             val account by controller.account.collectAsState()
             val signInState by controller.signInState.collectAsState()
             val screenControl by controller.screenControl.collectAsState()
+            val mcpServerState by controller.mcpServerState.collectAsState()
             val tvs by controller.tvStore.tvs.collectAsState()
             val tvSetup by controller.tvSetup.state.collectAsState()
             // Read permissionRevision to re-evaluate overlay, notification listener, and battery grants after returning from settings.
@@ -149,6 +150,15 @@ class MainActivity : ComponentActivity() {
                         controller.settings.setPortalPort(port)
                         if (token.isNotBlank()) controller.settings.setPortalToken(token)
                     },
+                    mcpServerState = mcpServerState,
+                    onMcpServerEnabledChange = controller::setMcpServerEnabled,
+                    onMcpAllowLanChange = controller::setMcpAllowLan,
+                    onSaveMcpServer = { port, token ->
+                        controller.setMcpServerPort(port)
+                        if (token != null) controller.setMcpToken(token)
+                    },
+                    onGenerateMcpToken = controller::regenerateMcpToken,
+                    onReadMcpToken = controller.settings::mcpToken,
                     onLiveMicChange = controller.settings::setLiveMic,
                     onEffortChange = controller.settings::setEffort,
                     onCustomInstructionsChange = controller.settings::setCustomInstructions,
@@ -220,6 +230,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         freefall.backgroundSince.value = null
+        freefall.moveToBackground = ::returnToSharedApp
         freefall.shizukuHost?.attach(this)
     }
 
@@ -236,6 +247,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        freefall.moveToBackground = null
         freefall.shizukuHost?.detach(this)
         if (!dictating) freefall.backgroundSince.value = SystemClock.uptimeMillis()
         super.onStop()

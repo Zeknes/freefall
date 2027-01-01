@@ -4,6 +4,8 @@ package io.github.colonelpanic8.freefall.ui
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -71,6 +73,7 @@ import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
 import io.github.colonelpanic8.freefall.data.TtsMode
+import io.github.colonelpanic8.freefall.mcp.McpServerState
 import io.github.colonelpanic8.freefall.tv.PairedTv
 import io.github.colonelpanic8.freefall.tv.TvSetupState
 
@@ -148,6 +151,12 @@ internal fun SettingsSheet(
     onRestartShizuku: () -> Unit,
     onRefreshRoutes: () -> Unit,
     onSavePortal: (Int, String) -> Unit,
+    mcpServerState: McpServerState,
+    onMcpServerEnabledChange: (Boolean) -> Unit,
+    onMcpAllowLanChange: (Boolean) -> Unit,
+    onSaveMcpServer: (Int, String?) -> Unit,
+    onGenerateMcpToken: () -> String,
+    onReadMcpToken: () -> String?,
     onFloatingPillChange: (Boolean) -> Unit,
     onRestModeChange: (OverlayRestMode) -> Unit,
     onTapFeedbackChange: (Boolean) -> Unit,
@@ -166,6 +175,9 @@ internal fun SettingsSheet(
     var portalPortText by remember(settings.portalPort) { mutableStateOf(settings.portalPort.toString()) }
     var portalTokenText by remember { mutableStateOf("") }
     var showPortalEditor by remember { mutableStateOf(false) }
+    var mcpPortText by remember(settings.mcpServerPort) { mutableStateOf(settings.mcpServerPort.toString()) }
+    var mcpTokenDraft by remember { mutableStateOf("") }
+    var showMcpConfig by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -378,6 +390,146 @@ internal fun SettingsSheet(
             }
 
             TvSettings(settings, tvs, tvSetup, tvActions)
+
+            // 2c. MCP Remote Control
+            SectionLabel("MCP REMOTE CONTROL")
+            BorderedCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val statusSummary =
+                        when {
+                            mcpServerState.running -> {
+                                val scopeLabel =
+                                    if (mcpServerState.bindAddress == "127.0.0.1") {
+                                        "adb-forward · loopback"
+                                    } else {
+                                        "LAN · Bearer token required"
+                                    }
+                                "Listening on ${mcpServerState.bindAddress}:${mcpServerState.port} ($scopeLabel)"
+                            }
+
+                            mcpServerState.error != null -> {
+                                "Error: ${mcpServerState.error}"
+                            }
+
+                            else -> {
+                                "Off · Expose /status, /run, /confirm, /stop for Freefall MCP"
+                            }
+                        }
+                    SettingSwitchRow(
+                        title = "Local MCP control server",
+                        subtitle = statusSummary,
+                        checked = settings.mcpServerEnabled,
+                        onCheckedChange = onMcpServerEnabledChange,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingSwitchRow(
+                        title = "Allow LAN access (0.0.0.0)",
+                        subtitle =
+                            if (settings.mcpAllowLan) {
+                                "Accepts LAN requests with Authorization: Bearer token"
+                            } else {
+                                "Loopback only (127.0.0.1) for zero-network adb forward"
+                            },
+                        checked = settings.mcpAllowLan,
+                        onCheckedChange = onMcpAllowLanChange,
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { showMcpConfig = !showMcpConfig },
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Text(if (showMcpConfig) "Hide config" else "Port & token", style = MaterialTheme.typography.labelLarge)
+                        }
+                        if (settings.hasMcpToken) {
+                            OutlinedButton(
+                                onClick = {
+                                    val token = onReadMcpToken()
+                                    if (!token.isNullOrBlank()) {
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Freefall MCP Token", token))
+                                        Toast.makeText(context, "MCP Bearer token copied.", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = 40.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            ) {
+                                Text("Copy token", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val token = onGenerateMcpToken()
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("Freefall MCP Token", token))
+                                Toast.makeText(context, "New MCP Bearer token generated and copied.", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Text(
+                                text = if (settings.hasMcpToken) "Rotate token" else "Generate token",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                    if (showMcpConfig) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = mcpPortText,
+                                onValueChange = { mcpPortText = it.filter(Char::isDigit).take(5) },
+                                label = { Text("Port") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(0.35f),
+                            )
+                            OutlinedTextField(
+                                value = mcpTokenDraft,
+                                onValueChange = { mcpTokenDraft = it },
+                                label = { Text(if (settings.hasMcpToken) "Replace token" else "Optional token") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.weight(0.65f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            if (settings.hasMcpToken && !settings.mcpAllowLan) {
+                                TextButton(
+                                    onClick = {
+                                        val port = mcpPortText.toIntOrNull()?.coerceIn(1, 65535) ?: settings.mcpServerPort
+                                        onSaveMcpServer(port, "")
+                                        mcpTokenDraft = ""
+                                    },
+                                ) {
+                                    Text("Clear token")
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    val port = mcpPortText.toIntOrNull()?.coerceIn(1, 65535) ?: settings.mcpServerPort
+                                    onSaveMcpServer(port, mcpTokenDraft.takeIf { it.isNotBlank() })
+                                    mcpTokenDraft = ""
+                                    showMcpConfig = false
+                                },
+                                modifier = Modifier.heightIn(min = 40.dp),
+                            ) {
+                                Text("Save MCP")
+                            }
+                        }
+                    }
+                }
+            }
 
             // 3. Overlay
             SectionLabel("SKYDIVE OVERLAY")

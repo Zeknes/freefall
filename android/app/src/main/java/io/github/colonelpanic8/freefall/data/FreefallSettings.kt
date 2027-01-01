@@ -3,9 +3,11 @@ package io.github.colonelpanic8.freefall.data
 import android.content.Context
 import androidx.core.content.edit
 import io.github.colonelpanic8.freefall.auth.SecretStore
+import io.github.colonelpanic8.freefall.mcp.DEFAULT_MCP_PORT
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.security.SecureRandom
 
 enum class ThemeMode {
     SYSTEM,
@@ -54,6 +56,10 @@ data class SettingsSnapshot(
     /** ID of the paired TV to control, or null for this phone. */
     val tvTarget: String? = null,
     val tvToasts: Boolean = true,
+    val mcpServerEnabled: Boolean = true,
+    val mcpServerPort: Int = DEFAULT_MCP_PORT,
+    val mcpAllowLan: Boolean = false,
+    val hasMcpToken: Boolean = false,
 )
 
 class FreefallSettings(
@@ -182,6 +188,45 @@ class FreefallSettings(
         mutable.value = mutable.value.copy(tvToasts = enabled)
     }
 
+    fun setMcpServerEnabled(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_MCP_SERVER_ENABLED, enabled) }
+        mutable.value = mutable.value.copy(mcpServerEnabled = enabled)
+    }
+
+    fun setMcpServerPort(port: Int) {
+        if (port !in 1..65535) return
+        prefs.edit { putInt(KEY_MCP_SERVER_PORT, port) }
+        mutable.value = mutable.value.copy(mcpServerPort = port)
+    }
+
+    fun setMcpAllowLan(enabled: Boolean) {
+        if (enabled && mcpToken().isNullOrBlank()) {
+            generateMcpToken()
+        }
+        prefs.edit { putBoolean(KEY_MCP_ALLOW_LAN, enabled) }
+        mutable.value = mutable.value.copy(mcpAllowLan = enabled)
+    }
+
+    fun mcpToken(): String? = secrets.read(SECRET_MCP_TOKEN)?.takeIf { it.isNotBlank() }
+
+    fun setMcpToken(token: String) {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) {
+            secrets.clear(SECRET_MCP_TOKEN)
+        } else {
+            secrets.write(SECRET_MCP_TOKEN, trimmed)
+        }
+        mutable.value = mutable.value.copy(hasMcpToken = trimmed.isNotEmpty())
+    }
+
+    fun generateMcpToken(): String {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        val generated = bytes.joinToString("") { "%02x".format(it) }
+        setMcpToken(generated)
+        return generated
+    }
+
     /** Per-orientation HUD pill anchor stored as UI state, not portable config. */
     fun loadHudPosition(landscape: Boolean): Pair<Boolean, Float>? {
         val prefix = if (landscape) "hud_land_" else "hud_port_"
@@ -242,6 +287,10 @@ class FreefallSettings(
             themeMode = theme,
             tvTarget = prefs.getString(KEY_TV_TARGET, null),
             tvToasts = prefs.getBoolean(KEY_TV_TOASTS, true),
+            mcpServerEnabled = prefs.getBoolean(KEY_MCP_SERVER_ENABLED, true),
+            mcpServerPort = prefs.getInt(KEY_MCP_SERVER_PORT, DEFAULT_MCP_PORT).coerceIn(1, 65535),
+            mcpAllowLan = prefs.getBoolean(KEY_MCP_ALLOW_LAN, false),
+            hasMcpToken = !mcpToken().isNullOrBlank(),
         )
     }
 
@@ -267,6 +316,10 @@ class FreefallSettings(
         private const val KEY_THEME = "theme"
         private const val KEY_TV_TARGET = "tv_target"
         private const val KEY_TV_TOASTS = "tv_toasts"
+        private const val KEY_MCP_SERVER_ENABLED = "mcp_server_enabled"
+        private const val KEY_MCP_SERVER_PORT = "mcp_server_port"
+        private const val KEY_MCP_ALLOW_LAN = "mcp_allow_lan"
         private const val SECRET_PORTAL_TOKEN = "portal.token"
+        private const val SECRET_MCP_TOKEN = "mcp.token"
     }
 }

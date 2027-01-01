@@ -93,6 +93,7 @@ import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
 import io.github.colonelpanic8.freefall.data.TtsMode
+import io.github.colonelpanic8.freefall.mcp.McpServerState
 import io.github.colonelpanic8.freefall.skydive.SessionPhase
 import io.github.colonelpanic8.freefall.skydive.VirtualPreviewFrame
 import io.github.colonelpanic8.freefall.tv.PairedTv
@@ -123,6 +124,12 @@ internal fun FreefallApp(
     onRestartShizuku: () -> Unit,
     onRefreshRoutes: () -> Unit,
     onSavePortal: (Int, String) -> Unit,
+    mcpServerState: McpServerState,
+    onMcpServerEnabledChange: (Boolean) -> Unit,
+    onMcpAllowLanChange: (Boolean) -> Unit,
+    onSaveMcpServer: (Int, String?) -> Unit,
+    onGenerateMcpToken: () -> String,
+    onReadMcpToken: () -> String?,
     onLiveMicChange: (Boolean) -> Unit,
     onEffortChange: (String) -> Unit,
     onCustomInstructionsChange: (String) -> Unit,
@@ -233,6 +240,7 @@ internal fun FreefallApp(
                             account = account,
                             signInState = signInState,
                             screenControl = screenControl,
+                            mcpServerState = mcpServerState,
                             canDrawOverlay = canDrawOverlay,
                             shizukuSupported = shizukuSupported,
                             virtualDisplaySupported = virtualDisplaySupported,
@@ -406,6 +414,12 @@ internal fun FreefallApp(
             onRestartShizuku = onRestartShizuku,
             onRefreshRoutes = onRefreshRoutes,
             onSavePortal = onSavePortal,
+            mcpServerState = mcpServerState,
+            onMcpServerEnabledChange = onMcpServerEnabledChange,
+            onMcpAllowLanChange = onMcpAllowLanChange,
+            onSaveMcpServer = onSaveMcpServer,
+            onGenerateMcpToken = onGenerateMcpToken,
+            onReadMcpToken = onReadMcpToken,
             onFloatingPillChange = onFloatingPillChange,
             onRestModeChange = onRestModeChange,
             onTapFeedbackChange = onTapFeedbackChange,
@@ -503,6 +517,7 @@ private fun ReadyAndSetupContent(
     account: ChatGptAccount?,
     signInState: SignInState,
     screenControl: ScreenControlStatus,
+    mcpServerState: McpServerState,
     canDrawOverlay: Boolean,
     shizukuSupported: Boolean,
     virtualDisplaySupported: Boolean,
@@ -560,6 +575,14 @@ private fun ReadyAndSetupContent(
         if (tv == null && virtualDisplaySupported && settings.virtualDisplay) {
             StatusChip(
                 label = "Virtual display",
+                active = true,
+                accent = colors.primary,
+                onClick = onOpenSettings,
+            )
+        }
+        if (mcpServerState.running) {
+            StatusChip(
+                label = "MCP :${mcpServerState.port}",
                 active = true,
                 accent = colors.primary,
                 onClick = onOpenSettings,

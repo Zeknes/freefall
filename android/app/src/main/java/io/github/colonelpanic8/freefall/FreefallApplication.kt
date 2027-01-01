@@ -20,6 +20,8 @@ class FreefallApplication :
     /** Null while Freefall's MainActivity is visible; [android.os.SystemClock.uptimeMillis] once the user leaves Freefall. */
     val backgroundSince = MutableStateFlow<Long?>(0L)
 
+    @Volatile var moveToBackground: (() -> Unit)? = null
+
     val settings by lazy { FreefallSettings(this) }
     val accountStore by lazy { ChatGptAccountStore(this) }
     val tvStore by lazy { LgTvStore(SecretStore(this)) }
@@ -42,6 +44,7 @@ class FreefallApplication :
             shizukuHost = shizukuHost,
             webRtcFactory = webRtcFactory,
             backgroundSince = backgroundSince,
+            moveToBackground = { moveToBackground?.invoke() },
         )
     }
 
@@ -50,6 +53,9 @@ class FreefallApplication :
     override fun onCreate() {
         super.onCreate()
         FreefallService.ensureChannel(this)
+        if (settings.current.mcpServerEnabled) {
+            controller
+        }
     }
 
     override fun isSessionActive(): Boolean = controller.isSessionActive()

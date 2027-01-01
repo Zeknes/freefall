@@ -3,8 +3,12 @@ package io.github.colonelpanic8.freefall.data
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import io.github.colonelpanic8.freefall.auth.SecretStore
+import io.github.colonelpanic8.freefall.mcp.DEFAULT_MCP_PORT
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FreefallSettingsTest {
@@ -30,6 +34,50 @@ class FreefallSettingsTest {
         assertEquals("", settings.current.customInstructions)
         assertEquals("", FreefallSettings(context).current.customInstructions)
         assertFalse(context.stored("freefall.settings").contains("custom_instructions"))
+    }
+
+    @Test
+    fun `mcp server settings persist and enabling LAN generates a bearer token`() {
+        val secrets = FakeSecretStore(context)
+        val settings = FreefallSettings(context, secrets)
+        assertTrue(settings.current.mcpServerEnabled)
+        assertEquals(DEFAULT_MCP_PORT, settings.current.mcpServerPort)
+        assertFalse(settings.current.mcpAllowLan)
+        assertFalse(settings.current.hasMcpToken)
+
+        settings.setMcpServerPort(19876)
+        settings.setMcpServerEnabled(false)
+        settings.setMcpAllowLan(true)
+
+        val generated = settings.mcpToken()
+        assertNotNull(generated)
+        assertTrue(generated!!.length >= 32)
+        assertTrue(settings.current.hasMcpToken)
+
+        val reloaded = FreefallSettings(context, secrets)
+        assertFalse(reloaded.current.mcpServerEnabled)
+        assertEquals(19876, reloaded.current.mcpServerPort)
+        assertTrue(reloaded.current.mcpAllowLan)
+        assertEquals(generated, reloaded.mcpToken())
+    }
+
+    private class FakeSecretStore(
+        context: Context,
+    ) : SecretStore(context) {
+        private val map = mutableMapOf<String, String>()
+
+        override fun read(name: String): String? = map[name]
+
+        override fun write(
+            name: String,
+            value: String,
+        ) {
+            map[name] = value
+        }
+
+        override fun clear(name: String) {
+            map.remove(name)
+        }
     }
 
     private class FakeContext : ContextWrapper(null) {

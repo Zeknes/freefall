@@ -5,6 +5,7 @@ import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
 import io.github.colonelpanic8.freefall.auth.awaitResponse
 import io.github.colonelpanic8.freefall.auth.obj
 import io.github.colonelpanic8.freefall.auth.str
+import io.github.colonelpanic8.freefall.mcp.McpRunMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -43,6 +44,7 @@ class SkydiveSignaling(
     private val customInstructions: String = "",
     private val television: Boolean = false,
     private val tvToasts: Boolean = true,
+    private val mcpMode: McpRunMode? = null,
     private val endpointUrl: String = "https://chatgpt.com/realtime/sd",
 ) : SkydiveSignaler {
     enum class Replies(
@@ -158,6 +160,7 @@ class SkydiveSignaling(
                         television = television,
                         hasInitialPrompt = goal.isNotBlank(),
                         tvToasts = tvToasts,
+                        mcpMode = mcpMode,
                     ),
                 )
                 if (goal.isNotBlank()) {
