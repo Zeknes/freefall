@@ -68,6 +68,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
+import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
@@ -244,9 +245,10 @@ internal fun SettingsSheet(
 
             // 2. Screen control
             SectionLabel("SCREEN CONTROL")
+            val providerLabel = screenControl.privilegedProvider.label
             val primaryBackend = settings.backends.firstOrNull() ?: "shizuku"
             SegmentedRow(
-                options = listOf("shizuku" to "Shizuku first", "portal" to "Portal first"),
+                options = listOf("shizuku" to "$providerLabel first", "portal" to "Portal first"),
                 selected = primaryBackend,
                 onSelect = onPreferredRouteChange,
             )
@@ -256,7 +258,7 @@ internal fun SettingsSheet(
                     SettingSwitchRow(
                         title = "Virtual display (experimental)",
                         subtitle =
-                            "Run your signed-in apps on an offscreen display using Shizuku. Locked use is controlled in Voice assistant.",
+                            "Run your signed-in apps on an offscreen display using $providerLabel. Locked use is controlled in Voice assistant.",
                         checked = settings.virtualDisplay,
                         onCheckedChange = onVirtualDisplayChange,
                     )
@@ -313,14 +315,14 @@ internal fun SettingsSheet(
                                 modifier = Modifier.heightIn(min = 40.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             ) {
-                                Text("Allow Shizuku", style = MaterialTheme.typography.labelLarge)
+                                Text("Allow $providerLabel", style = MaterialTheme.typography.labelLarge)
                             }
                             OutlinedButton(
                                 onClick = onOpenShizuku,
                                 modifier = Modifier.heightIn(min = 40.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             ) {
-                                Text("Open Shizuku", style = MaterialTheme.typography.labelLarge)
+                                Text("Open $providerLabel", style = MaterialTheme.typography.labelLarge)
                             }
                             OutlinedButton(
                                 onClick = onRestartShizuku,
@@ -785,10 +787,16 @@ private fun VoiceAssistantSettingsPage(
                     HeadsetPermissionRow()
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                val vaProviderLabel = screenControl.privilegedProvider.label
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Shizuku", style = MaterialTheme.typography.titleMedium)
-                        Text(screenControl.shizukuAccess ?: "Checking availability…", style = MaterialTheme.typography.bodyMedium)
+                        Text(vaProviderLabel, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            screenControl.shizukuAccess?.let {
+                                ShizukuControlHost.formatStatusForProvider(it, screenControl.privilegedProvider)
+                            } ?: "Checking availability…",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                     }
                     if (virtualDisplaySupported && !screenControl.shizukuReady) {
                         TextButton(onClick = onRequestShizuku) { Text("Set up") }
@@ -797,8 +805,8 @@ private fun VoiceAssistantSettingsPage(
                 Text("Virtual display", style = MaterialTheme.typography.titleMedium)
                 Text(
                     when {
-                        !virtualDisplaySupported -> "Requires Android 13 or later and Shizuku."
-                        !screenControl.shizukuReady -> "Start Shizuku and allow Freefall to connect."
+                        !virtualDisplaySupported -> "Requires Android 13 or later and $vaProviderLabel."
+                        !screenControl.shizukuReady -> "Start $vaProviderLabel and allow Freefall to connect."
                         else -> screenControl.virtualDisplayStatus ?: "Checked when you start a session."
                     },
                     style = MaterialTheme.typography.bodyMedium,

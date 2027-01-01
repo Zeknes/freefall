@@ -67,6 +67,81 @@ class ShizukuControlHostTest {
         }
 
     @Test
+    fun `privileged provider detection prefers Stellar when Stellar binder or Stellar-only install is present`() {
+        // Native Stellar binder always selects Stellar even when both managers are installed.
+        assertEquals(
+            PrivilegedProvider.STELLAR,
+            resolvePrivilegedProvider(
+                stellarBinderAlive = true,
+                shizukuBinderAlive = true,
+                stellarInstalled = true,
+                shizukuInstalled = true,
+            ),
+        )
+        // Shizuku-compat binder with only Stellar installed still reports Stellar.
+        assertEquals(
+            PrivilegedProvider.STELLAR,
+            resolvePrivilegedProvider(
+                stellarBinderAlive = false,
+                shizukuBinderAlive = true,
+                stellarInstalled = true,
+                shizukuInstalled = false,
+            ),
+        )
+        // Shizuku binder with Shizuku installed reports Shizuku.
+        assertEquals(
+            PrivilegedProvider.SHIZUKU,
+            resolvePrivilegedProvider(
+                stellarBinderAlive = false,
+                shizukuBinderAlive = true,
+                stellarInstalled = false,
+                shizukuInstalled = true,
+            ),
+        )
+        // Stopped Stellar (only Stellar installed) reports Stellar so UI says "Open Stellar".
+        assertEquals(
+            PrivilegedProvider.STELLAR,
+            resolvePrivilegedProvider(
+                stellarBinderAlive = false,
+                shizukuBinderAlive = false,
+                stellarInstalled = true,
+                shizukuInstalled = false,
+            ),
+        )
+        // Neither installed defaults to Shizuku with combined install message.
+        assertEquals(
+            PrivilegedProvider.SHIZUKU,
+            resolvePrivilegedProvider(
+                stellarBinderAlive = false,
+                shizukuBinderAlive = false,
+                stellarInstalled = false,
+                shizukuInstalled = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `route tracker and access status formatting adapt cleanly for Stellar`() {
+        val tracker = ShizukuRouteTracker()
+        val ready = tracker.probe(ShizukuControlHost.ALLOWED, virtualDisplay = false, provider = PrivilegedProvider.STELLAR)
+        assertEquals("Stellar", ready.label)
+        assertEquals(ScreenRouteStatus.Health.READY, ready.health)
+        assertTrue(ready.detail.contains("Stellar"))
+        assertFalse(ready.detail.contains("Shizuku"))
+
+        val stopped = tracker.probe(ShizukuControlHost.SERVER_STOPPED, virtualDisplay = false, provider = PrivilegedProvider.STELLAR)
+        assertEquals("Stellar", stopped.label)
+        assertEquals(ScreenRouteStatus.Health.SETUP_NEEDED, stopped.health)
+        assertTrue(stopped.detail.contains("Start it in Stellar"))
+        assertTrue(ShizukuControlHost.isAccessStatusMessage(stopped.detail))
+        assertTrue(ShizukuControlHost.startsWithAccessStatusMessage(stopped.detail))
+
+        val missing = tracker.probe(ShizukuControlHost.NOT_INSTALLED, virtualDisplay = false, provider = PrivilegedProvider.SHIZUKU)
+        assertTrue(missing.detail.contains("Stellar or Shizuku"))
+        assertTrue(ShizukuControlHost.isAccessStatusMessage(missing.detail))
+    }
+
+    @Test
     fun `second Allow Shizuku tap replaces stale pending permission request`() =
         runTest {
             val dispatcher = StandardTestDispatcher(testScheduler)

@@ -169,7 +169,8 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
         timeoutMillis: Long,
         block: () -> T,
     ): T {
-        require(Process.myUid() == SHELL_UID) { "Device control must run as Android's shell user" }
+        val uid = Process.myUid()
+        require(uid == SHELL_UID || uid == ROOT_UID) { "Device control must run as Android's shell or root user" }
         require(timeoutMillis in 1..MAX_TIMEOUT_MILLIS) { "Invalid timeout" }
         val task = operations.submit<T> { block() }
         return try {
@@ -225,7 +226,8 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
         onRepaired: () -> Unit = {},
         block: (UiAutomation) -> T,
     ): T {
-        require(Process.myUid() == SHELL_UID) { "Device control must run as Android's shell user" }
+        val uid = Process.myUid()
+        require(uid == SHELL_UID || uid == ROOT_UID) { "Device control must run as Android's shell or root user" }
         require(timeoutMillis in 1..MAX_TIMEOUT_MILLIS) { "Invalid timeout" }
         pendingRelease?.cancel(false)
         val identity = Binder.clearCallingIdentity()
@@ -299,6 +301,7 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
 
     private companion object {
         const val TAG = "FreefallDeviceControl"
+        const val ROOT_UID = 0
         const val SHELL_UID = 2000
         const val MAX_TIMEOUT_MILLIS = 30_000L
         const val MAX_DETAIL_CHARS = 300

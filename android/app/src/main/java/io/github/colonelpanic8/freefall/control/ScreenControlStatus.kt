@@ -17,6 +17,7 @@ data class ScreenControlStatus(
     val routes: List<ScreenRouteStatus> = emptyList(),
     val shizukuAccess: String? = null,
     val virtualDisplayStatus: String? = null,
+    val privilegedProvider: PrivilegedProvider = PrivilegedProvider.SHIZUKU,
 ) {
     val shizukuReady: Boolean get() = shizukuAccess == ShizukuControlHost.ALLOWED
 
@@ -63,23 +64,31 @@ internal class ShizukuRouteTracker {
     fun probe(
         access: String?,
         virtualDisplay: Boolean,
+        provider: PrivilegedProvider = PrivilegedProvider.SHIZUKU,
     ): ScreenRouteStatus {
+        val label = provider.label
         if (access == null) {
-            return ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.SETUP_NEEDED, "Requires Android 11 or later.")
+            return ScreenRouteStatus("shizuku", label, ScreenRouteStatus.Health.SETUP_NEEDED, "Requires Android 11 or later.")
         }
         val errorKey = if (virtualDisplay) "shizuku-virtual" else "shizuku"
         val lastErr = errors[errorKey]
+        val formattedAccess = ShizukuControlHost.formatStatusForProvider(access, provider)
         return when {
             access != ShizukuControlHost.ALLOWED -> {
-                ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.SETUP_NEEDED, access)
+                ScreenRouteStatus("shizuku", label, ScreenRouteStatus.Health.SETUP_NEEDED, formattedAccess)
             }
 
             lastErr != null -> {
-                ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.ERROR, lastErr)
+                ScreenRouteStatus(
+                    "shizuku",
+                    label,
+                    ScreenRouteStatus.Health.ERROR,
+                    ShizukuControlHost.formatStatusForProvider(lastErr, provider),
+                )
             }
 
             else -> {
-                ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.READY, access)
+                ScreenRouteStatus("shizuku", label, ScreenRouteStatus.Health.READY, formattedAccess)
             }
         }
     }

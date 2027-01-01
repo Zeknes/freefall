@@ -23,6 +23,7 @@ import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
 import io.github.colonelpanic8.freefall.control.PortalClient
 import io.github.colonelpanic8.freefall.control.PortalCommand
 import io.github.colonelpanic8.freefall.control.PortalIdentity
+import io.github.colonelpanic8.freefall.control.PrivilegedProvider
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenPrimitives
@@ -246,7 +247,10 @@ class FreefallController(
                             version = BuildConfig.VERSION_NAME,
                             signedIn = accountStore.signedIn,
                             screenControlReady = control.ready,
-                            activeRoute = control.activeRoute?.id,
+                            activeRoute =
+                                control.activeRoute?.let {
+                                    if (it.id == "shizuku") control.privilegedProvider.routeId else it.id
+                                },
                             overlayGranted = overlayPermissionGranted(app),
                             device = deviceName,
                             androidSdk = Build.VERSION.SDK_INT,
@@ -370,6 +374,7 @@ class FreefallController(
         refreshJob =
             scope.launch {
                 val access = shizukuHost?.accessStatus()
+                val provider = shizukuHost?.activeProvider ?: PrivilegedProvider.SHIZUKU
                 val recovered = routeTracker.onAccessUpdated(access)
                 if (recovered && mutableSession.value.errorBanner?.let(ShizukuControlHost::startsWithAccessStatusMessage) == true) {
                     mutableSession.value = mutableSession.value.copy(errorBanner = null)
@@ -379,10 +384,10 @@ class FreefallController(
                         if (id == "portal") {
                             probePortalRoute()
                         } else {
-                            probeShizukuRoute(access)
+                            probeShizukuRoute(access, provider)
                         }
                     }
-                mutableScreenControl.value = ScreenControlStatus(routes, access, virtualDisplayStatus)
+                mutableScreenControl.value = ScreenControlStatus(routes, access, virtualDisplayStatus, provider)
             }
     }
 
@@ -427,6 +432,8 @@ class FreefallController(
         val host = shizukuHost ?: return
         scope.launch {
             val result = host.requestAccess()
+            val provider = host.activeProvider
+            val displayMessage = ShizukuControlHost.formatStatusForProvider(result, provider)
             if (result == ShizukuControlHost.ALLOWED) {
                 routeTracker.clearShizuku()
                 mutableSession.value = mutableSession.value.copy(errorBanner = null)
@@ -434,8 +441,8 @@ class FreefallController(
                 if (host.accessStatus() == ShizukuControlHost.ALLOWED) {
                     routeTracker.report("shizuku", result)
                 }
-                mutableSession.value = mutableSession.value.copy(errorBanner = result)
-                Toast.makeText(app, result, Toast.LENGTH_LONG).show()
+                mutableSession.value = mutableSession.value.copy(errorBanner = displayMessage)
+                Toast.makeText(app, displayMessage, Toast.LENGTH_LONG).show()
                 if (result == ShizukuControlHost.SERVER_STOPPED) {
                     host.openShizukuApp()
                 }
@@ -447,28 +454,31 @@ class FreefallController(
     fun openShizukuApp() {
         val host = shizukuHost ?: return
         if (!host.openShizukuApp()) {
-            mutableSession.value = mutableSession.value.copy(errorBanner = ShizukuControlHost.NOT_INSTALLED)
-            Toast.makeText(app, ShizukuControlHost.NOT_INSTALLED, Toast.LENGTH_LONG).show()
+            val message = ShizukuControlHost.formatStatusForProvider(ShizukuControlHost.NOT_INSTALLED, host.activeProvider)
+            mutableSession.value = mutableSession.value.copy(errorBanner = message)
+            Toast.makeText(app, message, Toast.LENGTH_LONG).show()
         }
     }
 
     fun restartShizukuHelper() {
         val host = shizukuHost ?: return
         scope.launch {
+            val provider = host.activeProvider
             val outcome = runCatching { host.restartHelper() }
             if (outcome.isSuccess) {
                 routeTracker.clearShizuku()
                 mutableSession.value = mutableSession.value.copy(errorBanner = null)
-                Toast.makeText(app, "Shizuku helper restarted.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(app, "${provider.label} helper restarted.", Toast.LENGTH_SHORT).show()
             } else {
                 val message = outcome.exceptionOrNull()?.message ?: ShizukuControlHost.SERVER_STOPPED
+                val displayMessage = ShizukuControlHost.formatStatusForProvider(message, provider)
                 if (host.accessStatus() == ShizukuControlHost.ALLOWED) {
                     routeTracker.report("shizuku", message)
                 } else {
                     routeTracker.clearShizuku()
                 }
-                mutableSession.value = mutableSession.value.copy(errorBanner = message)
-                Toast.makeText(app, message, Toast.LENGTH_LONG).show()
+                mutableSession.value = mutableSession.value.copy(errorBanner = displayMessage)
+                Toast.makeText(app, displayMessage, Toast.LENGTH_LONG).show()
                 if (message == ShizukuControlHost.SERVER_STOPPED) {
                     host.openShizukuApp()
                 }
@@ -1264,10 +1274,14 @@ class FreefallController(
     private suspend fun portalProblem(): String? =
         if (settings.portalToken() == null) "Save Portal's token in settings to use Portal." else portalClient().problem()
 
-    private fun probeShizukuRoute(status: String?): ScreenRouteStatus =
+    private fun probeShizukuRoute(
+        status: String?,
+        provider: PrivilegedProvider = PrivilegedProvider.SHIZUKU,
+    ): ScreenRouteStatus =
         routeTracker.probe(
             access = status,
             virtualDisplay = settings.current.virtualDisplay && virtualDisplaySupported,
+            provider = provider,
         )
 
     private suspend fun probePortalRoute(): ScreenRouteStatus {

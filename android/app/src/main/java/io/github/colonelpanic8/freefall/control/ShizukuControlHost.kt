@@ -6,11 +6,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.RemoteException
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
+import com.stellar.server.IUserServiceCallback
+import io.github.colonelpanic8.freefall.BuildConfig
 import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.skydive.FrameStamp
 import io.github.colonelpanic8.freefall.skydive.ScreenFrame
@@ -38,6 +43,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.lang.ref.WeakReference
+import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -46,7 +52,31 @@ class ShizukuUnavailableException(
     val inputUncertain: Boolean = false,
 ) : Exception(message)
 
+enum class PrivilegedProvider(
+    val label: String,
+    val routeId: String,
+) {
+    STELLAR("Stellar", "stellar"),
+    SHIZUKU("Shizuku", "shizuku"),
+}
+
+internal fun resolvePrivilegedProvider(
+    stellarBinderAlive: Boolean,
+    shizukuBinderAlive: Boolean,
+    stellarInstalled: Boolean,
+    shizukuInstalled: Boolean,
+): PrivilegedProvider =
+    when {
+        stellarBinderAlive -> PrivilegedProvider.STELLAR
+        shizukuBinderAlive && stellarInstalled && !shizukuInstalled -> PrivilegedProvider.STELLAR
+        shizukuBinderAlive -> PrivilegedProvider.SHIZUKU
+        stellarInstalled && !shizukuInstalled -> PrivilegedProvider.STELLAR
+        else -> PrivilegedProvider.SHIZUKU
+    }
+
 internal interface ShizukuBridge {
+    fun activeProvider(): PrivilegedProvider = PrivilegedProvider.SHIZUKU
+
     fun addListeners(
         onPermissionResult: (requestCode: Int, granted: Boolean) -> Unit,
         onBinderDead: () -> Unit,
@@ -79,78 +109,212 @@ internal interface ShizukuBridge {
 private class AndroidShizukuBridge(
     private val applicationContext: Context,
 ) : ShizukuBridge {
-    private val serviceArgs =
+    private val componentName = ComponentName(applicationContext.packageName, ShizukuControlUserService::class.java.name)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val shizukuServiceArgs =
         rikka.shizuku.Shizuku
-            .UserServiceArgs(ComponentName(applicationContext.packageName, ShizukuControlUserService::class.java.name))
+            .UserServiceArgs(componentName)
             .daemon(false)
             .processNameSuffix("device_control")
             .tag("freefall-device-control")
             .version(7)
 
-    private var permissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
-    private var binderDeadListener: rikka.shizuku.Shizuku.OnBinderDeadListener? = null
-    private var binderReceivedListener: rikka.shizuku.Shizuku.OnBinderReceivedListener? = null
+    private var shizukuPermissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
+    private var shizukuBinderDeadListener: rikka.shizuku.Shizuku.OnBinderDeadListener? = null
+    private var shizukuBinderReceivedListener: rikka.shizuku.Shizuku.OnBinderReceivedListener? = null
+
+    private var stellarPermissionListener: roro.stellar.Stellar.OnRequestPermissionResultListener? = null
+    private var stellarBinderDeadListener: roro.stellar.Stellar.OnBinderDeadListener? = null
+    private var stellarBinderReceivedListener: roro.stellar.Stellar.OnBinderReceivedListener? = null
+
+    @Volatile private var boundViaStellar = false
+
+    @Volatile private var stellarServiceToken: String? = null
+
+    private fun isPackageInstalled(packageName: String): Boolean =
+        try {
+            applicationContext.packageManager.getApplicationInfo(packageName, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+
+    private fun stellarBinderAlive(): Boolean = runCatching { roro.stellar.Stellar.pingBinder() }.getOrDefault(false)
+
+    private fun shizukuBinderAlive(): Boolean = runCatching { rikka.shizuku.Shizuku.pingBinder() }.getOrDefault(false)
+
+    override fun activeProvider(): PrivilegedProvider =
+        resolvePrivilegedProvider(
+            stellarBinderAlive = stellarBinderAlive(),
+            shizukuBinderAlive = shizukuBinderAlive(),
+            stellarInstalled = isPackageInstalled(STELLAR_PACKAGE),
+            shizukuInstalled = isPackageInstalled(SHIZUKU_PACKAGE),
+        )
 
     override fun addListeners(
         onPermissionResult: (requestCode: Int, granted: Boolean) -> Unit,
         onBinderDead: () -> Unit,
         onBinderReceived: () -> Unit,
     ) {
-        permissionListener =
+        shizukuPermissionListener =
             rikka.shizuku.Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
                 onPermissionResult(requestCode, grantResult == PackageManager.PERMISSION_GRANTED)
             }
-        binderDeadListener = rikka.shizuku.Shizuku.OnBinderDeadListener { onBinderDead() }
-        binderReceivedListener = rikka.shizuku.Shizuku.OnBinderReceivedListener { onBinderReceived() }
-        rikka.shizuku.Shizuku.addRequestPermissionResultListener(checkNotNull(permissionListener))
-        rikka.shizuku.Shizuku.addBinderDeadListener(checkNotNull(binderDeadListener))
-        rikka.shizuku.Shizuku.addBinderReceivedListenerSticky(checkNotNull(binderReceivedListener))
+        shizukuBinderDeadListener = rikka.shizuku.Shizuku.OnBinderDeadListener { onBinderDead() }
+        shizukuBinderReceivedListener = rikka.shizuku.Shizuku.OnBinderReceivedListener { onBinderReceived() }
+        rikka.shizuku.Shizuku.addRequestPermissionResultListener(checkNotNull(shizukuPermissionListener))
+        rikka.shizuku.Shizuku.addBinderDeadListener(checkNotNull(shizukuBinderDeadListener))
+        rikka.shizuku.Shizuku.addBinderReceivedListenerSticky(checkNotNull(shizukuBinderReceivedListener))
+
+        stellarPermissionListener =
+            roro.stellar.Stellar.OnRequestPermissionResultListener { requestCode, allowed, _ ->
+                onPermissionResult(requestCode, allowed)
+            }
+        stellarBinderDeadListener = roro.stellar.Stellar.OnBinderDeadListener { onBinderDead() }
+        stellarBinderReceivedListener = roro.stellar.Stellar.OnBinderReceivedListener { onBinderReceived() }
+        runCatching {
+            roro.stellar.Stellar.addRequestPermissionResultListener(checkNotNull(stellarPermissionListener))
+            roro.stellar.Stellar.addBinderDeadListener(checkNotNull(stellarBinderDeadListener))
+            roro.stellar.Stellar.addBinderReceivedListenerSticky(checkNotNull(stellarBinderReceivedListener))
+        }
     }
 
-    override fun isInstalled(): Boolean =
-        try {
-            applicationContext.packageManager.getApplicationInfo(SHIZUKU_PACKAGE, 0)
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
-        }
+    override fun isInstalled(): Boolean = isPackageInstalled(STELLAR_PACKAGE) || isPackageInstalled(SHIZUKU_PACKAGE)
 
     override fun openApp(): Boolean {
-        val intent =
-            applicationContext.packageManager
-                .getLaunchIntentForPackage(SHIZUKU_PACKAGE)
-                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ?: return false
-        return runCatching {
-            applicationContext.startActivity(intent)
-            true
-        }.getOrDefault(false)
+        val ordered =
+            if (activeProvider() == PrivilegedProvider.STELLAR) {
+                listOf(STELLAR_PACKAGE, SHIZUKU_PACKAGE)
+            } else {
+                listOf(SHIZUKU_PACKAGE, STELLAR_PACKAGE)
+            }
+        for (pkg in ordered) {
+            val intent =
+                applicationContext.packageManager
+                    .getLaunchIntentForPackage(pkg)
+                    ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ?: continue
+            if (runCatching {
+                    applicationContext.startActivity(intent)
+                    true
+                }.getOrDefault(false)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
-    override fun isPreV11(): Boolean = runCatching { rikka.shizuku.Shizuku.isPreV11() }.getOrDefault(false)
+    override fun isPreV11(): Boolean =
+        if (stellarBinderAlive()) {
+            false
+        } else {
+            runCatching { rikka.shizuku.Shizuku.isPreV11() }.getOrDefault(false)
+        }
 
-    override fun pingBinder(): Boolean = runCatching { rikka.shizuku.Shizuku.pingBinder() }.getOrDefault(false)
+    override fun pingBinder(): Boolean = stellarBinderAlive() || shizukuBinderAlive()
 
     override fun permissionGranted(): Boolean =
-        runCatching { rikka.shizuku.Shizuku.checkSelfPermission() }.getOrNull() == PackageManager.PERMISSION_GRANTED
+        if (stellarBinderAlive()) {
+            runCatching { roro.stellar.Stellar.checkSelfPermission(STELLAR_PERMISSION) }.getOrDefault(false)
+        } else {
+            runCatching { rikka.shizuku.Shizuku.checkSelfPermission() }.getOrNull() == PackageManager.PERMISSION_GRANTED
+        }
 
     override fun requestPermission(requestCode: Int) {
-        rikka.shizuku.Shizuku.requestPermission(requestCode)
+        if (stellarBinderAlive()) {
+            roro.stellar.Stellar.requestPermission(STELLAR_PERMISSION, requestCode)
+        } else {
+            rikka.shizuku.Shizuku.requestPermission(requestCode)
+        }
     }
 
     override fun bindUserService(connection: ServiceConnection) {
-        rikka.shizuku.Shizuku.bindUserService(serviceArgs, connection)
+        if (stellarBinderAlive()) {
+            val stellarService = roro.stellar.Stellar.getService() ?: throw IllegalStateException(ShizukuControlHost.SERVER_STOPPED)
+            val verificationToken = UUID.randomUUID().toString()
+            val args =
+                Bundle().apply {
+                    putString(STELLAR_ARG_PACKAGE_NAME, applicationContext.packageName)
+                    putString(STELLAR_ARG_CLASS_NAME, ShizukuControlUserService::class.java.name)
+                    putString(STELLAR_ARG_PROCESS_SUFFIX, "device_control")
+                    putBoolean(STELLAR_ARG_DEBUG, BuildConfig.DEBUG)
+                    putBoolean(STELLAR_ARG_USE_32_BIT, false)
+                    putLong(STELLAR_ARG_VERSION_CODE, 7L)
+                    putString(STELLAR_ARG_TAG, "freefall-device-control")
+                    putInt(STELLAR_ARG_SERVICE_MODE, STELLAR_MODE_ONE_TIME)
+                    putString(STELLAR_ARG_VERIFICATION_TOKEN, verificationToken)
+                }
+            boundViaStellar = true
+            val callback =
+                object : IUserServiceCallback.Stub() {
+                    override fun onServiceConnected(
+                        service: IBinder,
+                        returnedToken: String?,
+                    ) {
+                        if (returnedToken != verificationToken) {
+                            AppLog.w("FreefallStellar", "Rejected Stellar user service with mismatched verification token")
+                            mainHandler.post { connection.onServiceDisconnected(componentName) }
+                            return
+                        }
+                        mainHandler.post { connection.onServiceConnected(componentName, service) }
+                    }
+
+                    override fun onServiceDisconnected() {
+                        mainHandler.post { connection.onServiceDisconnected(componentName) }
+                    }
+
+                    override fun onServiceStartFailed(
+                        errorCode: Int,
+                        message: String?,
+                    ) {
+                        AppLog.w("FreefallStellar", "Stellar user service failed ($errorCode): ${message.orEmpty()}")
+                        mainHandler.post { connection.onServiceDisconnected(componentName) }
+                    }
+                }
+            stellarServiceToken = stellarService.startUserService(args, callback)
+        } else {
+            boundViaStellar = false
+            stellarServiceToken = null
+            rikka.shizuku.Shizuku.bindUserService(shizukuServiceArgs, connection)
+        }
     }
 
     override fun unbindUserService(
         connection: ServiceConnection,
         remove: Boolean,
     ) {
-        rikka.shizuku.Shizuku.unbindUserService(serviceArgs, connection, remove)
+        if (boundViaStellar) {
+            boundViaStellar = false
+            val token = stellarServiceToken
+            stellarServiceToken = null
+            if (token != null) {
+                runCatching {
+                    roro.stellar.Stellar
+                        .getService()
+                        ?.stopUserService(token)
+                }
+            }
+        } else {
+            rikka.shizuku.Shizuku.unbindUserService(shizukuServiceArgs, connection, remove)
+        }
     }
 
     private companion object {
+        const val STELLAR_PACKAGE = "roro.stellar.manager"
         const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        const val STELLAR_PERMISSION = "stellar"
+        const val STELLAR_ARG_PACKAGE_NAME = "stellar:userservice-package"
+        const val STELLAR_ARG_CLASS_NAME = "stellar:userservice-class"
+        const val STELLAR_ARG_PROCESS_SUFFIX = "stellar:userservice-process-suffix"
+        const val STELLAR_ARG_DEBUG = "stellar:userservice-debug"
+        const val STELLAR_ARG_USE_32_BIT = "stellar:userservice-use32bit"
+        const val STELLAR_ARG_VERSION_CODE = "stellar:userservice-version"
+        const val STELLAR_ARG_TAG = "stellar:userservice-tag"
+        const val STELLAR_ARG_SERVICE_MODE = "stellar:userservice-mode"
+        const val STELLAR_ARG_VERIFICATION_TOKEN = "stellar:userservice-verification-token"
+        const val STELLAR_MODE_ONE_TIME = 0
     }
 }
 
@@ -273,6 +437,10 @@ class ShizukuControlHost internal constructor(
     }
 
     fun openShizukuApp(): Boolean = bridge.openApp()
+
+    val activeProvider: PrivilegedProvider get() = bridge.activeProvider()
+
+    val providerLabel: String get() = activeProvider.label
 
     suspend fun accessStatus(): String =
         try {
@@ -811,9 +979,37 @@ class ShizukuControlHost internal constructor(
         private val ACCESS_STATUS_MESSAGES =
             listOf(NOT_INSTALLED, SERVER_STOPPED, UPDATE_SHIZUKU, PERMISSION_DENIED, SURFACE_REQUIRED, NOT_ALLOWED)
 
-        fun isAccessStatusMessage(message: String): Boolean = message in ACCESS_STATUS_MESSAGES
+        fun formatStatusForProvider(
+            message: String,
+            provider: PrivilegedProvider,
+        ): String =
+            when {
+                message == NOT_INSTALLED -> {
+                    "Stellar or Shizuku is not installed. Install and start Stellar or Shizuku to let Freefall control the screen."
+                }
 
-        fun startsWithAccessStatusMessage(message: String): Boolean = ACCESS_STATUS_MESSAGES.any { message.startsWith(it) }
+                provider == PrivilegedProvider.STELLAR -> {
+                    message.replace("Shizuku", "Stellar")
+                }
+
+                else -> {
+                    message
+                }
+            }
+
+        private fun normalizeProviderName(message: String): String =
+            if (message.startsWith("Stellar or Shizuku is not installed")) {
+                NOT_INSTALLED
+            } else {
+                message.replace("Stellar", "Shizuku")
+            }
+
+        fun isAccessStatusMessage(message: String): Boolean = normalizeProviderName(message) in ACCESS_STATUS_MESSAGES
+
+        fun startsWithAccessStatusMessage(message: String): Boolean {
+            val normalized = normalizeProviderName(message)
+            return ACCESS_STATUS_MESSAGES.any { normalized.startsWith(it) }
+        }
 
         internal const val PERMISSION_REQUEST_CODE = 62119
         private const val TAG = "FreefallShizuku"

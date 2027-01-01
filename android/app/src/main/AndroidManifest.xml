@@ -20,9 +20,10 @@
         android:name="android.hardware.microphone"
         android:required="false" />
 
-    <uses-sdk tools:overrideLibrary="rikka.shizuku.api" />
+    <uses-sdk tools:overrideLibrary="rikka.shizuku.api,roro.stellar.api,roro.stellar.provider,roro.stellar.shared,com.stellar.aidl" />
 
     <queries>
+        <package android:name="roro.stellar.manager" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.mobilerun.portal" />
         <intent>
@@ -56,6 +57,18 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <provider
+            android:name="roro.stellar.StellarProvider"
+            android:authorities="${applicationId}.stellar"
+            android:enabled="@bool/shizuku_enabled"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <meta-data
+            android:name="roro.stellar.permissions"
+            android:value="stellar" />
 
         <activity
             android:name=".MainActivity"

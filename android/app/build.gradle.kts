@@ -124,6 +124,7 @@ dependencies {
     implementation(libs.play.services.wearable)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
+    implementation(libs.stellar.api)
     implementation(libs.webrtc)
 
     debugImplementation(libs.androidx.compose.ui.tooling)

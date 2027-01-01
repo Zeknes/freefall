@@ -356,7 +356,12 @@ internal fun FreefallApp(
                                         )
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            text = if (screenControl.shizukuReady) "Voice assistant" else "Set up Shizuku",
+                                            text =
+                                                if (screenControl.shizukuReady) {
+                                                    "Voice assistant"
+                                                } else {
+                                                    "Set up ${screenControl.privilegedProvider.label}"
+                                                },
                                             style = MaterialTheme.typography.labelLarge,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -608,25 +613,30 @@ private fun ReadyAndSetupContent(
             onCancelSignIn = onCancelSignIn,
         )
     } else if (tv == null && !screenControl.ready) {
+        val providerLabel = screenControl.privilegedProvider.label
         val shizukuRoute = screenControl.routes.firstOrNull { it.id == "shizuku" }
         val shizukuErrored = shizukuSupported && shizukuRoute?.health == ScreenRouteStatus.Health.ERROR
         val shizukuStopped = shizukuSupported && screenControl.shizukuAccess == ShizukuControlHost.SERVER_STOPPED
         val showOpenShizuku =
             shizukuSupported &&
-                (shizukuStopped || shizukuErrored || shizukuRoute?.detail == ShizukuControlHost.PERMISSION_DENIED)
+                (
+                    shizukuStopped ||
+                        shizukuErrored ||
+                        screenControl.shizukuAccess == ShizukuControlHost.PERMISSION_DENIED
+                )
         BorderedCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     when {
                         shizukuErrored -> "Screen control needs attention"
-                        shizukuStopped -> "Shizuku is not running"
+                        shizukuStopped -> "$providerLabel is not running"
                         else -> "Enable screen control"
                     },
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
                     shizukuRoute?.detail
-                        ?: "Freefall uses Shizuku (recommended) or local Portal to stream your screen and perform taps.",
+                        ?: "Freefall uses Stellar or Shizuku (recommended) or local Portal to stream your screen and perform taps.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
                 )
@@ -640,7 +650,7 @@ private fun ReadyAndSetupContent(
                         }
                     } else if (shizukuStopped) {
                         Button(onClick = onOpenShizuku, shape = CircleShape, modifier = Modifier.heightIn(min = 40.dp)) {
-                            Text("Open Shizuku")
+                            Text("Open $providerLabel")
                         }
                         OutlinedButton(
                             onClick = onRequestShizuku,
@@ -648,11 +658,11 @@ private fun ReadyAndSetupContent(
                             border = BorderStroke(1.dp, colors.outlineVariant),
                             modifier = Modifier.heightIn(min = 40.dp),
                         ) {
-                            Text("Check Shizuku")
+                            Text("Check $providerLabel")
                         }
                     } else if (shizukuSupported) {
                         Button(onClick = onRequestShizuku, shape = CircleShape, modifier = Modifier.heightIn(min = 40.dp)) {
-                            Text("Allow Shizuku")
+                            Text("Allow $providerLabel")
                         }
                     }
                     if (showOpenShizuku && !shizukuStopped) {
@@ -662,7 +672,7 @@ private fun ReadyAndSetupContent(
                             border = BorderStroke(1.dp, colors.outlineVariant),
                             modifier = Modifier.heightIn(min = 40.dp),
                         ) {
-                            Text("Open Shizuku")
+                            Text("Open $providerLabel")
                         }
                     }
                     OutlinedButton(
