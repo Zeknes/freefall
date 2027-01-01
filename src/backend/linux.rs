@@ -187,6 +187,13 @@ enum HyprlandTarget {
     DmsLauncher,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmsLauncher {
+    Island,
+    Standard,
+    UmbrielLayer,
+}
+
 async fn launcher_status() -> Result<Option<Value>> {
     let Ok(data) = run("dms", &["ipc", "call", "island", "status"]).await else {
         return Ok(None);
@@ -195,6 +202,20 @@ async fn launcher_status() -> Result<Option<Value>> {
         return Ok(None);
     };
     Ok(value.is_object().then_some(value))
+}
+
+/// DMS only reports focus for the launcher inside its island. Its separate
+/// launcher window is a layer surface, so ask the compositor about that one.
+async fn umbriel_launcher_focused() -> Result<bool> {
+    let data = run("umbriel", &["layers", "--json"]).await?;
+    let layers: Vec<Value> = serde_json::from_str(&data)?;
+    Ok(layers.iter().any(|layer| {
+        layer["focused"] == true
+            && matches!(
+                layer["namespace"].as_str(),
+                Some("dms:spotlight" | "dms:launcher" | "dms:app-launcher")
+            )
+    }))
 }
 
 impl HyprlandTarget {
@@ -308,8 +329,7 @@ pub struct Linux {
     enigo: Option<Arc<Mutex<Enigo>>>,
     pointer_invalid: bool,
     launcher: Option<Child>,
-    dms: bool,
-    dms_island: bool,
+    dms: Option<DmsLauncher>,
     dms_query_sent: bool,
     niri_bindings: HashMap<(u32, String), bindings::NiriBindAction>,
     legacy_dispatch: bool,
@@ -347,8 +367,7 @@ impl Linux {
             enigo: None,
             pointer_invalid: false,
             launcher: None,
-            dms: false,
-            dms_island: false,
+            dms: None,
             dms_query_sent: false,
             niri_bindings,
             legacy_dispatch: false,
@@ -552,8 +571,7 @@ impl Linux {
     }
 
     fn clear_dms_launcher(&mut self) {
-        self.dms = false;
-        self.dms_island = false;
+        self.dms = None;
         self.dms_query_sent = false;
     }
 
@@ -1249,18 +1267,6 @@ impl Linux {
             self.monitor.compositor != Compositor::None,
             "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
         );
-        let lower = key.to_ascii_lowercase();
-        if self.dms
-            && matches!(
-                lower.as_str(),
-                "enter" | "return" | "\r" | "\n" | "escape" | "esc"
-            )
-        {
-            if self.dms_island && matches!(lower.as_str(), "enter" | "return" | "\r" | "\n") {
-                self.wait_for_launcher(true).await?;
-            }
-            self.clear_dms_launcher();
-        }
         let mask = keys::mask(mods)?;
         if self.niri()
             && mask & keys::SUPER_MASK != 0
@@ -1279,6 +1285,7 @@ impl Linux {
                 || super_chord
                 || self.hyprland() && (code == keys::KEY_LEFTMETA || ctrl_alt_fn)
                 || shortcut && self.use_virtual_input().await;
+            self.check_launcher_key(code).await?;
             if let Some(target) = target {
                 target.check().await?;
             }
@@ -1343,8 +1350,8 @@ impl Linux {
             "Release held keys before typing text"
         );
         // A layer-shell launcher can have keyboard focus over an unrelated XWayland window.
-        if self.dms {
-            if self.dms_island && self.wait_for_launcher(false).await? {
+        if let Some(launcher) = self.dms {
+            if launcher != DmsLauncher::Standard && self.wait_for_launcher(false).await? {
                 return Ok(Some(HyprlandTarget::DmsLauncher));
             }
             return Ok(None);
@@ -1423,6 +1430,9 @@ impl Linux {
         if let Some(target) = target {
             return self.hyprland_text(text, target).await;
         }
+        if self.umbriel() && self.dms.is_some() {
+            self.wait_for_launcher(false).await?;
+        }
         if self.portal_scoped() {
             return self.portal_keyboard()?.type_text(text).await;
         }
@@ -1476,7 +1486,7 @@ impl Linux {
         if text.is_empty() {
             return Ok(());
         }
-        if self.niri() && self.dms && !self.dms_query_sent {
+        if self.niri() && self.dms.is_some() && !self.dms_query_sent {
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             let submit = normalized.ends_with('\n');
             let query = normalized.trim_end_matches('\n');
@@ -1516,11 +1526,9 @@ impl Linux {
         if self.portal.as_ref().is_some_and(PortalInput::uses_eis) {
             return self.portal_keyboard()?.type_text(&text).await;
         }
+        let launcher = self.dms;
         for chunk in text.split_inclusive(['\n', '\t']) {
-            ensure!(
-                self.dms || target != Some(HyprlandTarget::DmsLauncher),
-                "Launcher closed during text input"
-            );
+            ensure!(self.dms == launcher, "Launcher closed during text input");
             let part = chunk.trim_end_matches(['\n', '\t']);
             if !part.is_empty() {
                 self.type_part(part, target.as_ref()).await?;
@@ -1536,19 +1544,74 @@ impl Linux {
         Ok(())
     }
 
+    async fn check_launcher_key(&mut self, code: u32) -> Result<()> {
+        let Some(launcher) = self.dms else {
+            return Ok(());
+        };
+        if self.umbriel() {
+            // Start the worker before the final focus check.
+            self.start_devices().await?;
+        }
+        let result = if launcher != DmsLauncher::Standard && (code == keys::KEY_ENTER || self.umbriel())
+        {
+            self.wait_for_launcher(code == keys::KEY_ENTER)
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        // Keep guarding retries after a refused Enter. Escape cancels even if focus was lost.
+        if code == keys::KEY_ESC || (code == keys::KEY_ENTER && result.is_ok()) {
+            self.clear_dms_launcher();
+        }
+        result
+    }
+
+    async fn wait_for_umbriel_launcher() -> Result<DmsLauncher> {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            // Without an island host DMS omits launcherInputFocused altogether.
+            if launcher_status()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s["launcherInputFocused"] == true)
+            {
+                return Ok(DmsLauncher::Island);
+            }
+            if umbriel_launcher_focused().await? {
+                return Ok(DmsLauncher::UmbrielLayer);
+            }
+            ensure!(Instant::now() < deadline, "No focused DMS launcher");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn wait_for_launcher(&self, require_match: bool) -> Result<bool> {
+        if self.dms == Some(DmsLauncher::UmbrielLayer) {
+            if require_match {
+                // The standalone launcher debounces app search but reports no count.
+                sleep(Duration::from_millis(180)).await;
+            }
+            ensure!(umbriel_launcher_focused().await?, "DMS launcher lost focus");
+            return Ok(true);
+        }
+
         let deadline = Instant::now() + Duration::from_millis(1500);
         loop {
             let Some(status) = launcher_status().await? else {
+                ensure!(!self.umbriel(), "DMS launcher lost focus");
                 sleep(Duration::from_millis(180)).await;
                 return Ok(false);
             };
-            if status.get("launcherInputFocused").is_none() {
+            if !self.umbriel() && status.get("launcherInputFocused").is_none() {
                 // Older DMS versions don't report focus.
                 sleep(Duration::from_millis(180)).await;
                 return Ok(false);
             }
-            if status["launcherInputFocused"] == true
+            let focused = status["launcherInputFocused"] == true;
+            ensure!(focused || !self.umbriel(), "DMS launcher lost focus");
+            if focused
                 && (!require_match || status["launcherResultCount"].as_u64().unwrap_or(0) > 0)
             {
                 return Ok(true);
@@ -1603,6 +1666,21 @@ impl Linux {
         if self.portal_scoped() {
             return self.press("super", &[]).await;
         }
+        self.clear_dms_launcher();
+        if self.umbriel()
+            && executable("dms").is_some()
+            && run("dms", &["ipc", "call", "launcher", "open"])
+                .await
+                .is_ok()
+        {
+            // Once DMS accepted open, never stack another launcher on top of it.
+            let result = Self::wait_for_umbriel_launcher().await;
+            if result.is_err() {
+                let _ = run("dms", &["ipc", "call", "launcher", "close"]).await;
+            }
+            self.dms = Some(result?);
+            return Ok(());
+        }
         if (self.hyprland() || self.niri() || self.sway()) && executable("dms").is_some() {
             let opened = match run("dms", &["ipc", "call", "launcher", "open"]).await {
                 Ok(out) if dms_ipc_succeeded(&out) => true,
@@ -1613,9 +1691,13 @@ impl Linux {
             };
             crate::log_file::record("DMS", &format!("launcher open ok={opened}"));
             if opened {
-                self.dms = true;
                 self.dms_query_sent = false;
-                self.dms_island = self.wait_for_launcher(false).await?;
+                let has_island = self.wait_for_launcher(false).await?;
+                self.dms = Some(if has_island {
+                    DmsLauncher::Island
+                } else {
+                    DmsLauncher::Standard
+                });
                 return Ok(());
             }
         }
@@ -1844,6 +1926,9 @@ impl Linux {
             return Ok(());
         }
         let virtual_input = self.use_virtual_input().await;
+        if down {
+            self.check_launcher_key(code).await?;
+        }
         if down && !virtual_input {
             self.held_keys.insert(code);
         } else if !down && self.x11() && self.enigo.is_none() {

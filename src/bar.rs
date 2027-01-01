@@ -58,6 +58,8 @@ mod hyprland;
 #[cfg(target_os = "linux")]
 mod niri;
 mod planner;
+#[cfg(target_os = "linux")]
+mod umbriel;
 mod usage;
 #[cfg(any(windows, test))]
 mod windows_corners;
@@ -5115,37 +5117,10 @@ fn should_emit_bar_input(
 }
 
 #[cfg(target_os = "linux")]
-enum CompositorPlacement {
+enum WaylandBar {
     Hyprland(hyprland::PlacementHandle),
     Niri(niri::PlacementHandle),
-}
-
-#[cfg(target_os = "linux")]
-impl CompositorPlacement {
-    fn hide(&mut self) {
-        match self {
-            Self::Hyprland(handle) => handle.hide(),
-            Self::Niri(handle) => handle.hide(),
-        }
-    }
-
-    fn show(&mut self) {
-        match self {
-            Self::Hyprland(handle) => handle.show(),
-            Self::Niri(_) => {}
-        }
-    }
-
-    fn can_hide_window(&self) -> bool {
-        matches!(self, Self::Hyprland(_))
-    }
-
-    fn observe_ui(&mut self, bar_visible: bool, size: Vec2) {
-        match self {
-            Self::Hyprland(handle) => handle.observe_ui(bar_visible, size),
-            Self::Niri(handle) => handle.observe_ui(bar_visible, size),
-        }
-    }
+    Umbriel(umbriel::VisibilityHandle),
 }
 
 struct BarApp {
@@ -5169,7 +5144,7 @@ struct BarApp {
     refused_size: Vec2,
     keep_prompt_focus: bool,
     #[cfg(target_os = "linux")]
-    compositor_placement: Option<CompositorPlacement>,
+    wayland_bar: Option<WaylandBar>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -5234,7 +5209,7 @@ impl BarApp {
             refused_size: Vec2::ZERO,
             keep_prompt_focus: false,
             #[cfg(target_os = "linux")]
-            compositor_placement: None,
+            wayland_bar: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -5345,24 +5320,25 @@ impl BarApp {
 
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
         #[cfg(target_os = "linux")]
-        if let Some(placement) = &mut self.compositor_placement {
-            if visible {
-                placement.show();
-            } else {
-                placement.hide();
-            }
+        match &mut self.wayland_bar {
+            Some(WaylandBar::Hyprland(placement)) if visible => placement.show(),
+            Some(WaylandBar::Hyprland(placement)) => placement.hide(),
+            Some(WaylandBar::Niri(placement)) if !visible => placement.hide(),
+            Some(WaylandBar::Niri(_)) => {}
+            Some(WaylandBar::Umbriel(handle)) => handle.set(visible),
+            None => {}
         }
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
     }
 
-    /// Wayland has no request to hide a window, so only Hyprland's dispatchers can.
+    /// Hiding a mapped Wayland toplevel requires compositor support.
     fn can_hide_window(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.compositor_placement
-                .as_ref()
-                .is_some_and(CompositorPlacement::can_hide_window)
-                || !is_wayland_window_session()
+            matches!(
+                self.wayland_bar,
+                Some(WaylandBar::Hyprland(_) | WaylandBar::Umbriel(_))
+            ) || !is_wayland_window_session()
         }
         #[cfg(not(target_os = "linux"))]
         true
@@ -5374,10 +5350,18 @@ impl BarApp {
 
     /// A session keeps running in the tray, but a pending approval needs its buttons on screen.
     fn show_for_confirm(&mut self, ctx: &egui::Context) {
-        if !self.state.bar_visible
-            && let Some(req) = &self.state.pending_confirm
-            && self.last_confirm_id.as_ref() != Some(&req.command_id)
-        {
+        let Some(req) = &self.state.pending_confirm else {
+            self.last_confirm_id = None;
+            return;
+        };
+        if self.last_confirm_id.as_ref() == Some(&req.command_id) {
+            return;
+        }
+        self.last_confirm_id = Some(req.command_id.clone());
+        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
+        if !self.state.bar_visible {
             let effect = self.state.handle_activate();
             self.apply_effect(ctx, effect);
         }
@@ -5422,6 +5406,12 @@ impl BarApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if let Some(WaylandBar::Umbriel(handle)) = &mut self.wayland_bar
+            && let Some(visible) = handle.correction()
+        {
+            self.state.bar_visible = visible;
+        }
         while let Ok(event) = self.events.try_recv() {
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
@@ -10636,8 +10626,14 @@ impl eframe::App for BarApp {
         self.drain_events(&ctx);
 
         #[cfg(target_os = "linux")]
-        if let Some(placement) = &mut self.compositor_placement {
-            placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
+        match &mut self.wayland_bar {
+            Some(WaylandBar::Hyprland(placement)) => {
+                placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
+            }
+            Some(WaylandBar::Niri(placement)) => {
+                placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
+            }
+            _ => {}
         }
         let now = Instant::now();
         self.position_tracker
@@ -10656,19 +10652,6 @@ impl eframe::App for BarApp {
             && let Some(action) = self.state.handle_escape(now)
         {
             self.dispatch(action);
-        }
-        let current_confirm_id = self
-            .state
-            .pending_confirm
-            .as_ref()
-            .map(|req| req.command_id.clone());
-        if current_confirm_id != self.last_confirm_id {
-            if current_confirm_id.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-            }
-            self.last_confirm_id = current_confirm_id;
         }
         if self.state.pending_confirm.is_some() {
             let typing = ctx.egui_wants_keyboard_input();
@@ -10733,7 +10716,7 @@ impl eframe::App for BarApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "linux")]
         {
-            self.compositor_placement = None;
+            self.wayland_bar = None;
         }
         #[cfg(windows)]
         self.windows_drag.detach();
@@ -10878,15 +10861,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
     #[cfg(target_os = "linux")]
-    let placement = if is_wayland_window_session() {
-        match current_compositor() {
-            Compositor::Hyprland => Some(CompositorPlacement::Hyprland(hyprland::start(&runtime))),
-            Compositor::Niri => Some(CompositorPlacement::Niri(niri::start(&runtime))),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let compositor = is_wayland_window_session().then(current_compositor);
+    #[cfg(target_os = "linux")]
+    let bar_runtime = runtime.clone();
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
@@ -10935,7 +10912,19 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             );
             #[cfg(target_os = "linux")]
             {
-                app.compositor_placement = placement;
+                app.wayland_bar = match compositor {
+                    Some(Compositor::Hyprland) => {
+                        Some(WaylandBar::Hyprland(hyprland::start(&bar_runtime)))
+                    }
+                    Some(Compositor::Niri) => {
+                        Some(WaylandBar::Niri(niri::start(&bar_runtime)))
+                    }
+                    Some(Compositor::Umbriel) => Some(WaylandBar::Umbriel(umbriel::start(
+                        &bar_runtime,
+                        cc.egui_ctx.clone(),
+                    ))),
+                    _ => None,
+                };
             }
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
@@ -14074,7 +14063,6 @@ mod tests {
         assert!(app.state.bar_visible);
 
         // Minimizing again with the same request still open keeps the bar hidden.
-        app.last_confirm_id = Some("cmd_1".into());
         app.state.bar_visible = false;
         app.show_for_confirm(&ctx);
         assert!(!app.state.bar_visible);
