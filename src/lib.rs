@@ -28,6 +28,7 @@ pub use ink::Tone;
 #[path = "backend/input_fixture.rs"]
 mod input_fixture;
 pub mod log_file;
+pub mod mcp;
 pub mod mirror;
 pub mod native;
 pub mod options;

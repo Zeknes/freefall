@@ -2758,6 +2758,7 @@ impl BarState {
             SessionEvent::LocalInput(active) => {
                 self.local_input = active && self.connection == ConnectionState::Connected;
             }
+            SessionEvent::CommandExecuted { .. } => {}
             SessionEvent::Cleared => {
                 self.live_ink = false;
                 self.push_log(LogKind::Status, "Overlay cleared");

@@ -14,6 +14,17 @@ pub struct Android {
     cursor: Cursor,
     dimensions: Dimensions,
     drag: Option<Cursor>,
+    serial: Option<String>,
+}
+
+pub(crate) fn adb_args<'a>(serial: Option<&'a str>, tail: &[&'a str]) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(tail.len() + 2);
+    if let Some(serial) = serial.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-s");
+        args.push(serial);
+    }
+    args.extend_from_slice(tail);
+    args
 }
 
 fn text_argument(text: &str) -> Result<String> {
@@ -53,12 +64,22 @@ fn scroll_endpoints(base: Cursor, dx: i32, dy: i32) -> (Cursor, Cursor) {
 }
 
 impl Android {
-    pub fn new(dimensions: Dimensions) -> Self {
+    pub fn new(dimensions: Dimensions, serial: Option<String>) -> Self {
         Self {
             cursor: Cursor::center(SCREEN),
             dimensions,
             drag: None,
+            serial: serial.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }),
         }
+    }
+
+    async fn run_adb(&self, tail: &[&str]) -> Result<()> {
+        let args = adb_args(self.serial.as_deref(), tail);
+        run("adb", &args).await?;
+        Ok(())
     }
 
     pub fn cancel_drag(&mut self) {
@@ -80,21 +101,9 @@ impl Android {
         let size = self.size()?;
         let (x, y) = start.scale(SCREEN, size);
         let (u, v) = end.scale(SCREEN, size);
-        run(
-            "adb",
-            &[
-                "shell",
-                "input",
-                "swipe",
-                &x.to_string(),
-                &y.to_string(),
-                &u.to_string(),
-                &v.to_string(),
-                "300",
-            ],
-        )
-        .await?;
-        Ok(())
+        let (xs, ys, us, vs) = (x.to_string(), y.to_string(), u.to_string(), v.to_string());
+        self.run_adb(&["shell", "input", "swipe", &xs, &ys, &us, &vs, "300"])
+            .await
     }
 
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
@@ -117,11 +126,8 @@ impl Android {
                 if kind == "computer.click" {
                     let target = self.cursor.target(cmd, SCREEN)?;
                     let (x, y) = target.scale(SCREEN, self.size()?);
-                    run(
-                        "adb",
-                        &["shell", "input", "tap", &x.to_string(), &y.to_string()],
-                    )
-                    .await?;
+                    let (xs, ys) = (x.to_string(), y.to_string());
+                    self.run_adb(&["shell", "input", "tap", &xs, &ys]).await?;
                     self.cursor = target;
                 } else {
                     let start = self.cursor.target(&cmd["from"], SCREEN)?;
@@ -167,14 +173,15 @@ impl Android {
                     "right" => "22",
                     _ => bail!("Unsupported Android key"),
                 };
-                run("adb", &["shell", "input", "keyevent", code]).await?;
+                self.run_adb(&["shell", "input", "keyevent", code]).await?;
             }
             "computer.text" | "computer.press" => {
                 let text = cmd["text"]
                     .as_str()
                     .or_else(|| cmd["character"].as_str())
                     .context("Missing Android text")?;
-                run("adb", &["shell", "input", "text", &text_argument(text)?]).await?;
+                let arg = text_argument(text)?;
+                self.run_adb(&["shell", "input", "text", &arg]).await?;
             }
             _ => bail!("Unsupported Android command: {kind}"),
         }

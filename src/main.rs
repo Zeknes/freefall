@@ -70,6 +70,22 @@ async fn run_async(opts: Options) -> Result<()> {
 }
 
 fn run(mut opts: Options) -> Result<()> {
+    if opts.is_mcp() {
+        let mcp_stdout = freefall::mcp::claim_mcp_stdout()?;
+        let _discovered_env = freefall::mcp::linux_env::bootstrap_linux_session_env();
+        opts.apply_mcp_args();
+        opts.load_session_config()?;
+        opts.validate()?;
+        let _ = freefall::log_file::init_default();
+        let display_mode = protocol::current_display_mode();
+        freefall::log_file::record_startup_summary(&opts, &display_mode);
+        opts.accounts = auth::Accounts::load(opts.account.as_deref(), false)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()?;
+        return runtime.block_on(freefall::mcp::run_stdio(opts, mcp_stdout));
+    }
     #[cfg(target_os = "linux")]
     if opts.list_displays {
         return freefall::backend::list_x11_displays();

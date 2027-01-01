@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -248,6 +248,59 @@ pub enum BarTheme {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpRunMode {
+    #[default]
+    Inspect,
+    Annotate,
+    Operate,
+}
+
+impl McpRunMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::Annotate => "annotate",
+            Self::Operate => "operate",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Args, PartialEq)]
+pub struct McpArgs {
+    /// Use a named Freefall sign-in for MCP sessions, or 'default' for the original account.
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
+    /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml.
+    #[arg(long, visible_alias = "config", value_name = "FILE")]
+    pub session_config: Option<PathBuf>,
+    /// Monitors to share on Linux (focused, primary, all, or a monitor name/index).
+    #[arg(long, value_name = "WHICH", visible_alias = "display")]
+    pub monitors: Option<Monitors>,
+    /// Portal input transport on GNOME and KDE Wayland (default: auto).
+    #[arg(long, value_enum, value_name = "TRANSPORT")]
+    pub portal_input: Option<PortalInputMode>,
+    /// Model reasoning effort override for MCP sessions.
+    #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high", "xhigh"])]
+    pub reasoning_effort: Option<String>,
+    /// Screen captures per second, up to 30.
+    #[arg(long)]
+    pub fps: Option<f64>,
+    /// Carry native WebRTC over ICE-TCP through a loopback HTTP CONNECT proxy.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub rtc_http_proxy: Option<String>,
+    /// Append private session events to a JSONL file.
+    #[arg(long, value_name = "FILE")]
+    pub trace: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Subcommand, PartialEq)]
+pub enum CliCommand {
+    /// Run a Model Context Protocol (MCP) stdio server for Linux desktop inspection, annotation, and control.
+    Mcp(McpArgs),
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "freefall",
@@ -255,6 +308,8 @@ pub enum BarTheme {
     about = "A Linux, Windows, and Android WebRTC client for Skydive"
 )]
 pub struct Options {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
     /// Check local tools, display session, and account access without starting a session.
     #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
@@ -447,6 +502,12 @@ pub struct Options {
     #[arg(skip)]
     session_overlay: Option<bool>,
     #[arg(skip)]
+    session_ask_approval: Option<bool>,
+    #[arg(skip)]
+    pub(crate) mcp_mode: Option<McpRunMode>,
+    #[arg(skip)]
+    pub adb_serial: Option<String>,
+    #[arg(skip)]
     session_hyprland_bindings: Option<bool>,
     #[arg(skip)]
     session_monitors: Option<Monitors>,
@@ -574,7 +635,67 @@ impl Options {
         self.transport() == Transport::Rust && self.audio_input.is_none()
     }
 
+    pub fn is_mcp(&self) -> bool {
+        matches!(self.command, Some(CliCommand::Mcp(_)))
+    }
+
+    pub fn mcp_mode(&self) -> Option<McpRunMode> {
+        self.mcp_mode
+    }
+
+    pub fn set_mcp_mode(&mut self, mode: Option<McpRunMode>) {
+        self.mcp_mode = mode;
+    }
+
+    pub fn set_ask_approval(&mut self, enabled: bool) {
+        self.session_ask_approval = Some(enabled);
+    }
+
+    pub fn apply_mcp_args(&mut self) {
+        let Some(CliCommand::Mcp(args)) = self.command.clone() else {
+            return;
+        };
+        if let Some(account) = args.account {
+            self.account = Some(account);
+        }
+        if let Some(session_config) = args.session_config {
+            self.session_config = Some(session_config);
+        }
+        if let Some(monitors) = args.monitors {
+            self.monitors = Some(monitors);
+        }
+        if let Some(portal_input) = args.portal_input {
+            self.portal_input = Some(portal_input);
+        }
+        if let Some(effort) = args.reasoning_effort {
+            self.reasoning_effort = Some(effort);
+        }
+        if let Some(fps) = args.fps {
+            self.fps = Some(fps);
+        }
+        if let Some(proxy) = args.rtc_http_proxy {
+            self.rtc_http_proxy = Some(proxy);
+        }
+        if let Some(trace) = args.trace {
+            self.trace = Some(trace);
+        }
+        self.mode = Mode::Linux;
+        self.transport = Some(Transport::Rust);
+        self.bar = false;
+        self.ui = false;
+        self.interactive = false;
+        self.demo = false;
+        self.no_planner = true;
+        self.no_wake_word = true;
+        self.no_long_context = true;
+        self.set_mic(false);
+        self.set_system_audio(false);
+    }
+
     pub fn planner_enabled(&self) -> bool {
+        if self.is_mcp() || self.mcp_mode.is_some() {
+            return false;
+        }
         let enabled = self.planner
             || self
                 .loaded_config
@@ -686,6 +807,9 @@ impl Options {
     }
 
     pub fn mic(&self) -> bool {
+        if self.is_mcp() || self.mcp_mode.is_some() {
+            return false;
+        }
         if let Some(enabled) = self.session_mic {
             return enabled;
         }
@@ -710,6 +834,9 @@ impl Options {
     /// Whether the user can give another request after Skydive finishes one.
     /// Planner sessions still end, since `computer.stop` pauses the planner.
     pub(crate) fn accepts_follow_ups(&self) -> bool {
+        if self.is_mcp() || self.mcp_mode.is_some() {
+            return false;
+        }
         // The microphone is on by default and in saved settings, so with a prompt
         // it only counts when requested for this run.
         let mic = self.mic()
@@ -736,6 +863,9 @@ impl Options {
     }
 
     pub fn system_audio(&self) -> bool {
+        if self.is_mcp() || self.mcp_mode.is_some() {
+            return false;
+        }
         if let Some(enabled) = self.session_system_audio {
             return enabled;
         }
@@ -762,6 +892,9 @@ impl Options {
     }
 
     pub fn play_audio(&self) -> bool {
+        if self.is_mcp() || self.mcp_mode.is_some() {
+            return false;
+        }
         if self.play_audio {
             true
         } else {
@@ -770,6 +903,9 @@ impl Options {
     }
 
     pub fn speak_labels(&self) -> bool {
+        if self.is_mcp() || self.mcp_mode.is_some() {
+            return false;
+        }
         self.speak_labels || self.loaded_config.speak_labels.unwrap_or(false)
     }
 
@@ -800,6 +936,9 @@ impl Options {
     }
 
     pub fn ask_approval(&self) -> bool {
+        if let Some(enabled) = self.session_ask_approval {
+            return enabled;
+        }
         self.ask_approval || self.loaded_config.ask_approval.unwrap_or(false)
     }
 
@@ -900,7 +1039,7 @@ impl Options {
     }
 
     pub fn wake_word_enabled(&self) -> bool {
-        if self.no_wake_word {
+        if self.no_wake_word || self.is_mcp() || self.mcp_mode.is_some() {
             false
         } else if self.wake_word {
             true

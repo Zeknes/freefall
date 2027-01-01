@@ -25,7 +25,7 @@ use crate::{
     frame::{FrameEncoding, VideoFrame},
     ice::{IceState, IceTracker},
     ink::{self, Tone},
-    options::{Options, Transport},
+    options::{McpRunMode, Options, Transport},
     protocol::{self, Screen, Trace},
     readback::Readback,
     renderer::{Renderer, StatusKind},
@@ -401,7 +401,82 @@ pub enum SessionEvent {
     OverlayVisible(bool),
     OverlayHasInk(bool),
     MicLevel(f32),
+    CommandExecuted {
+        command_type: String,
+        summary: String,
+        succeeded: bool,
+        error: Option<String>,
+        duration_ms: u64,
+    },
     Cleared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpCommandDecision {
+    Execute,
+    CaptureReplyOnly,
+    Deny(&'static str),
+}
+
+fn mcp_command_policy_check(
+    mode: McpRunMode,
+    kind: &str,
+    drawing: bool,
+    reply: bool,
+    has_renderer: bool,
+) -> McpCommandDecision {
+    if matches!(
+        kind,
+        "computer.stop"
+            | "computer.hangup"
+            | "computer.release"
+            | "computer.wait"
+            | "computer.sleep"
+            | "computer.inspect"
+            | "computer.confirm.cancel"
+    ) {
+        return McpCommandDecision::Execute;
+    }
+    if kind == "computer.confirm" {
+        return match mode {
+            McpRunMode::Inspect => {
+                McpCommandDecision::Deny("Blocked by MCP inspect mode: desktop operations are disabled")
+            }
+            McpRunMode::Annotate => McpCommandDecision::Deny(
+                "Blocked by MCP annotate mode: desktop operations are disabled",
+            ),
+            McpRunMode::Operate => McpCommandDecision::Execute,
+        };
+    }
+    if drawing {
+        return match mode {
+            McpRunMode::Inspect => {
+                if reply {
+                    McpCommandDecision::CaptureReplyOnly
+                } else {
+                    McpCommandDecision::Deny(
+                        "Blocked by MCP inspect mode: screen annotation is disabled",
+                    )
+                }
+            }
+            McpRunMode::Annotate | McpRunMode::Operate => {
+                if reply && !has_renderer {
+                    McpCommandDecision::CaptureReplyOnly
+                } else {
+                    McpCommandDecision::Execute
+                }
+            }
+        };
+    }
+    match mode {
+        McpRunMode::Inspect => {
+            McpCommandDecision::Deny("Blocked by MCP inspect mode: desktop input is disabled")
+        }
+        McpRunMode::Annotate => McpCommandDecision::Deny(
+            "Blocked by MCP annotate mode: keyboard and mouse input are disabled",
+        ),
+        McpRunMode::Operate => McpCommandDecision::Execute,
+    }
 }
 
 struct Freshness {
@@ -1137,7 +1212,7 @@ impl Session<'_> {
 
     fn interactive_confirm_enabled(&self, has_control: bool) -> bool {
         self.opts.interactive
-            || (self.opts.bar && has_control)
+            || ((self.opts.bar || self.opts.mcp_mode().is_some()) && has_control)
             || (self.opts.transport() == Transport::Chrome && self.opts.ui)
     }
 
@@ -1772,6 +1847,18 @@ impl Session<'_> {
                                     text: format!("Allowed: {title}"),
                                     kind: StatusKind::Message(Tone::Info),
                                 }
+                            } else if self.opts.mcp_mode() == Some(McpRunMode::Operate) {
+                                let title = confirm_title(&event);
+                                let detail = confirm_detail(&event, &title);
+                                self.notify(SessionEvent::ConfirmPrompt(Some(ConfirmRequest {
+                                    command_id: format!("safety:{}", uuid::Uuid::new_v4().simple()),
+                                    title: title.clone(),
+                                    detail,
+                                })));
+                                Command::Status {
+                                    text: format!("Confirm: {title}"),
+                                    kind: StatusKind::Message(Tone::Warning),
+                                }
                             } else {
                                 continue;
                             }
@@ -1890,6 +1977,21 @@ impl Session<'_> {
                                         kind: StatusKind::Message(Tone::Info),
                                     }
                                 } else {
+                                    if needs_confirmation
+                                        && self.opts.ask_approval()
+                                        && self.opts.mcp_mode() == Some(McpRunMode::Operate)
+                                    {
+                                        self.notify(SessionEvent::ConfirmPrompt(Some(
+                                            ConfirmRequest {
+                                                command_id: format!(
+                                                    "safety:{}",
+                                                    uuid::Uuid::new_v4().simple()
+                                                ),
+                                                title: format!("Safety confirmation ({outcome})"),
+                                                detail: Some(why.to_owned()),
+                                            },
+                                        )));
+                                    }
                                     Command::Status {
                                         text: format!("Safety ({outcome}): {why}"),
                                         kind: StatusKind::SafetyBlocked,
@@ -2335,9 +2437,21 @@ impl Session<'_> {
                         let allow_reply_while_held = reply
                             && !superseded
                             && !self.planner.as_ref().is_some_and(|p| p.is_paused());
+                        let mcp_decision = self.opts.mcp_mode().map(|mode| {
+                            mcp_command_policy_check(
+                                mode,
+                                kind,
+                                drawing,
+                                reply,
+                                backend.renderer.is_some(),
+                            )
+                        });
                         let began = Instant::now();
                         let result = if ended && !drawing && !always_allowed {
                             Err(anyhow!("Skipped after the session ended"))
+                        } else if let Some(McpCommandDecision::Deny(reason)) = mcp_decision {
+                            batch_failed |= !drawing && !always_allowed && kind != "computer.confirm";
+                            Err(anyhow!("{reason}"))
                         } else if (held || superseded)
                             && !always_allowed
                             && !is_wait
@@ -2387,7 +2501,9 @@ impl Session<'_> {
                                 authorized.map(|_| false)
                             }
                         } else if authorized.is_ok() || always_allowed {
-                            if planner_reply {
+                            if planner_reply
+                                || matches!(mcp_decision, Some(McpCommandDecision::CaptureReplyOnly))
+                            {
                                 Ok(false)
                             } else if self.takeover.is_some() && is_wait {
                                 tokio::select! {
@@ -2457,6 +2573,13 @@ impl Session<'_> {
                                 },
                                 elapsed_ms
                             ));
+                            self.notify(SessionEvent::CommandExecuted {
+                                command_type: kind.to_owned(),
+                                summary,
+                                succeeded: result.is_ok(),
+                                error: result.as_ref().err().map(|e| format!("{e:#}")),
+                                duration_ms: elapsed_ms as u64,
+                            });
                         }
                         let reply_text = if reply {
                             // Keep X11 placement instructions out of the planner, bar, logs, and speech.
@@ -2898,7 +3021,18 @@ impl Session<'_> {
                     command_id,
                     approved,
                 } => {
-                    self.confirm.resolve(Some(&command_id), approved);
+                    if !self.confirm.resolve(Some(&command_id), approved)
+                        && command_id.starts_with("safety:")
+                    {
+                        self.notify(SessionEvent::ConfirmPrompt(None));
+                        let response_text = if approved {
+                            self.clear_safety_gate();
+                            SAFETY_AUTO_CONFIRM_TEXT
+                        } else {
+                            "Confirmation denied by user. Do not perform that action; stop and report."
+                        };
+                        self.event(protocol::text_event(response_text)).await?;
+                    }
                 }
             }
         }

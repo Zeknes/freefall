@@ -1499,7 +1499,7 @@ pub(crate) enum Source {
     Sandbox(Renderer),
     Linux(Display),
     Windows(Monitor),
-    Android(Screen, Dimensions),
+    Android(Screen, Dimensions, Option<String>),
     Ios(IosCapture),
     Webos(WebosCapture),
 }
@@ -1950,12 +1950,9 @@ impl Source {
                 let frame = capture_xcap(monitor, banner, encoding).await?;
                 return Ok((!is_stale()).then_some(frame));
             }
-            Self::Android(screen, dimensions) => {
-                let bytes = output(
-                    command("adb").args(["exec-out", "screencap", "-p"]),
-                    Duration::from_secs(3),
-                )
-                .await?;
+            Self::Android(screen, dimensions, serial) => {
+                let args = super::android::adb_args(serial.as_deref(), &["exec-out", "screencap", "-p"]);
+                let bytes = output(command("adb").args(args), Duration::from_secs(3)).await?;
                 if is_stale() {
                     return Ok(None);
                 }

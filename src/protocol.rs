@@ -22,7 +22,7 @@ use crate::backend::{
 use crate::config::PlannerMode;
 #[cfg(not(windows))]
 use crate::options::ydotool_socket;
-use crate::options::{Mode, Options, chrome, executable};
+use crate::options::{McpRunMode, Mode, Options, chrome, executable};
 use crate::platform;
 
 #[derive(Clone, Copy, Debug)]
@@ -350,7 +350,7 @@ impl Screen {
         }
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
-        } else if directed {
+        } else if directed || opts.mcp_mode().is_some() {
             computer["drawing"] = json!({"supported":["ink"]});
         }
 
@@ -525,6 +525,25 @@ impl Screen {
             }
             if !self.ink && opts.has_local_actions() {
                 opts.actions.describe(&mut context);
+            }
+            if let Some(mcp_mode) = opts.mcp_mode() {
+                match mcp_mode {
+                    McpRunMode::Inspect => {
+                        context.push_str(
+                            " MCP mode: INSPECT (read-only). Do NOT click, move, drag, scroll, type, press keys, or draw shapes on screen; all input and shape drawing commands are blocked. Inspect the live screen, answer the user's goal concisely via a single text1 ink reply (captured as text without drawing on screen), and immediately call computer.stop.",
+                        );
+                    }
+                    McpRunMode::Annotate => {
+                        context.push_str(
+                            " MCP mode: ANNOTATE (transparent overlay only). Do NOT click, move, drag, scroll, type, press keys, or trigger hotkeys; all keyboard and mouse input commands are blocked. Draw clear visual annotations (pen/boxes/arrows) and/or a concise text1 reply on the transparent overlay to address the goal, then immediately call computer.stop.",
+                        );
+                    }
+                    McpRunMode::Operate => {
+                        context.push_str(
+                            " MCP mode: OPERATE. Complete the user's desktop goal safely and efficiently. When finished or blocked, report a concise summary via text1 ink and immediately call computer.stop.",
+                        );
+                    }
+                }
             }
             context
         };

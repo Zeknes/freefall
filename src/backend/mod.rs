@@ -1,5 +1,5 @@
 //! Capture runs independently of the serial input queue, including during long drags.
-mod android;
+pub(crate) mod android;
 pub(crate) mod bindings;
 pub(crate) mod capture;
 mod ios;
@@ -87,6 +87,7 @@ pub struct Backend {
     input: Input,
     actions: Actions,
     pub step: u8,
+    keep_overlay_on_reset: bool,
 }
 
 async fn open_linux_overlay(
@@ -326,8 +327,9 @@ impl Backend {
             Mode::Android => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = android::SCREEN;
-                let capture = Capture::new(Source::Android(screen, dimensions.clone()));
-                let input = Input::Android(Android::new(dimensions));
+                let serial = opts.adb_serial.clone();
+                let capture = Capture::new(Source::Android(screen, dimensions.clone(), serial.clone()));
+                let input = Input::Android(Android::new(dimensions, serial));
                 (screen, capture, None, input)
             }
             Mode::Ios => {
@@ -388,7 +390,12 @@ impl Backend {
             input,
             actions: opts.actions.clone(),
             step: 1,
+            keep_overlay_on_reset: false,
         })
+    }
+
+    pub fn set_preserve_overlay_on_reset(&mut self, keep: bool) {
+        self.keep_overlay_on_reset = keep;
     }
 
     pub(crate) fn check_input(&self) -> Result<()> {
@@ -595,7 +602,8 @@ impl Backend {
             _ => Ok(()),
         };
         self.step = 1;
-        if let Some(renderer) = &self.renderer
+        if !self.keep_overlay_on_reset
+            && let Some(renderer) = &self.renderer
             && let Err(e) = renderer.reset().await
         {
             eprintln!("[OVERLAY] Reset failed: {e:#}");
@@ -714,6 +722,7 @@ mod tests {
                 input: Input::Linux(Box::new(linux)),
                 actions: Actions::default(),
                 step: 1,
+                keep_overlay_on_reset: false,
             };
             assert!(backend.modifiers().is_empty());
         }
@@ -735,6 +744,7 @@ mod tests {
             input: Input::Linux(Box::new(linux)),
             actions: Actions::default(),
             step: 3,
+            keep_overlay_on_reset: false,
         };
         backend.reset().await?;
         assert_eq!(backend.step, 1);
@@ -759,6 +769,7 @@ mod tests {
                 input: Input::Linux(Box::new(linux)),
                 actions: Actions::default(),
                 step: 1,
+                keep_overlay_on_reset: false,
             };
 
             backend
