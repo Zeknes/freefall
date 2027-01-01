@@ -117,6 +117,8 @@ internal fun FreefallApp(
     onOpenSettings: () -> Unit,
     onCloseSettings: () -> Unit,
     onStartSignIn: () -> Unit,
+    onStartDeviceCodeSignIn: () -> Unit,
+    onSubmitSignInCallback: (String) -> Unit,
     onCancelSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onRequestShizuku: () -> Unit,
@@ -247,6 +249,8 @@ internal fun FreefallApp(
                             lastReply = session.latestReply,
                             lastSummary = session.lastResult?.summary,
                             onStartSignIn = onStartSignIn,
+                            onStartDeviceCodeSignIn = onStartDeviceCodeSignIn,
+                            onSubmitSignInCallback = onSubmitSignInCallback,
                             onCancelSignIn = onCancelSignIn,
                             onRequestShizuku = onRequestShizuku,
                             onOpenShizuku = onOpenShizuku,
@@ -524,6 +528,8 @@ private fun ReadyAndSetupContent(
     lastReply: String?,
     lastSummary: String?,
     onStartSignIn: () -> Unit,
+    onStartDeviceCodeSignIn: () -> Unit,
+    onSubmitSignInCallback: (String) -> Unit,
     onCancelSignIn: () -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
@@ -597,6 +603,8 @@ private fun ReadyAndSetupContent(
         SignInCard(
             signInState = signInState,
             onStartSignIn = onStartSignIn,
+            onStartDeviceCodeSignIn = onStartDeviceCodeSignIn,
+            onSubmitSignInCallback = onSubmitSignInCallback,
             onCancelSignIn = onCancelSignIn,
         )
     } else if (tv == null && !screenControl.ready) {
@@ -783,6 +791,8 @@ private fun ReadyAndSetupContent(
 private fun SignInCard(
     signInState: SignInState,
     onStartSignIn: () -> Unit,
+    onStartDeviceCodeSignIn: () -> Unit,
+    onSubmitSignInCallback: (String) -> Unit,
     onCancelSignIn: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -805,7 +815,13 @@ private fun SignInCard(
                         shape = CircleShape,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) {
-                        Text("Sign in with device code", style = MaterialTheme.typography.labelLarge)
+                        Text("Sign in with browser", style = MaterialTheme.typography.labelLarge)
+                    }
+                    TextButton(
+                        onClick = onStartDeviceCodeSignIn,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    ) {
+                        Text("Use device code instead", style = MaterialTheme.typography.labelMedium)
                     }
                 }
 
@@ -815,7 +831,141 @@ private fun SignInCard(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Text("Requesting sign-in code…", style = MaterialTheme.typography.bodyMedium)
+                        Text("Requesting sign-in…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
+                is SignInState.WaitingForBrowser -> {
+                    var callbackInput by remember(signInState.authorizeUrl) { mutableStateOf("") }
+                    var showPaste by remember(signInState.authorizeUrl) {
+                        mutableStateOf(!signInState.browserLaunched || !signInState.callbackListening)
+                    }
+                    Text(
+                        signInState.notice,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                    if (signInState.errorMessage != null) {
+                        Text(
+                            signInState.errorMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.error,
+                        )
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, signInState.authorizeUrl.toUri()))
+                                }
+                            },
+                            enabled = !signInState.exchanging,
+                            shape = CircleShape,
+                            modifier = Modifier.heightIn(min = 42.dp),
+                        ) {
+                            Text("Open browser")
+                        }
+                        OutlinedButton(
+                            onClick = { copyText(context, signInState.authorizeUrl, "Sign-in link") },
+                            enabled = !signInState.exchanging,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            modifier = Modifier.heightIn(min = 42.dp),
+                        ) {
+                            Text("Copy link")
+                        }
+                        OutlinedButton(
+                            onClick = { showPaste = !showPaste },
+                            enabled = !signInState.exchanging,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            modifier = Modifier.heightIn(min = 42.dp),
+                        ) {
+                            Text(if (showPaste) "Hide paste" else "Paste callback")
+                        }
+                    }
+                    if (showPaste) {
+                        Text(
+                            "After signing in, copy the http://localhost:1455/auth/callback?... URL from your browser.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = callbackInput,
+                            onValueChange = { callbackInput = it },
+                            placeholder = { Text("http://localhost:1455/auth/callback?…") },
+                            enabled = !signInState.exchanging,
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    val text =
+                                        cm
+                                            ?.primaryClip
+                                            ?.takeIf { it.itemCount > 0 }
+                                            ?.getItemAt(0)
+                                            ?.coerceToText(context)
+                                            ?.toString()
+                                            ?.trim()
+                                            .orEmpty()
+                                    if (text.isNotEmpty()) {
+                                        callbackInput = text
+                                    } else {
+                                        Toast.makeText(context, "Clipboard is empty.", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                enabled = !signInState.exchanging,
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, colors.outlineVariant),
+                                modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                            ) {
+                                Text("Paste")
+                            }
+                            Button(
+                                onClick = { onSubmitSignInCallback(callbackInput) },
+                                enabled = !signInState.exchanging && callbackInput.isNotBlank(),
+                                shape = CircleShape,
+                                modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                            ) {
+                                Text("Finish sign-in")
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (signInState.exchanging || signInState.callbackListening) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            }
+                            Text(
+                                text =
+                                    when {
+                                        signInState.exchanging -> "Exchanging tokens…"
+                                        signInState.callbackListening -> "Waiting for browser callback…"
+                                        else -> "Ready for pasted callback"
+                                    },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = onCancelSignIn) { Text("Cancel") }
                     }
                 }
 
@@ -889,7 +1039,13 @@ private fun SignInCard(
                         shape = CircleShape,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                     ) {
-                        Text("Try again")
+                        Text("Try again in browser")
+                    }
+                    TextButton(
+                        onClick = onStartDeviceCodeSignIn,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    ) {
+                        Text("Use device code instead", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }

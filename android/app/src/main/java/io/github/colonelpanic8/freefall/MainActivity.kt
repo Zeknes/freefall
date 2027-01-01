@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import io.github.colonelpanic8.freefall.assistant.FreefallVoiceInteractionService
 import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
 import io.github.colonelpanic8.freefall.service.FreefallService
@@ -139,7 +140,9 @@ class MainActivity : ComponentActivity() {
                     settingsOpen = settingsOpen,
                     onOpenSettings = { settingsOpen = true },
                     onCloseSettings = { settingsOpen = false },
-                    onStartSignIn = controller::startSignIn,
+                    onStartSignIn = { controller.startBrowserSignIn(::openBrowserUrl) },
+                    onStartDeviceCodeSignIn = controller::startSignIn,
+                    onSubmitSignInCallback = controller::submitSignInCallback,
                     onCancelSignIn = controller::cancelSignIn,
                     onSignOut = controller::signOut,
                     onRequestShizuku = controller::requestShizukuAccess,
@@ -319,6 +322,14 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Switch to the app you want to share to resume Freefall.", Toast.LENGTH_LONG).show()
         }
     }
+
+    private fun openBrowserUrl(url: String): Boolean =
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33 &&

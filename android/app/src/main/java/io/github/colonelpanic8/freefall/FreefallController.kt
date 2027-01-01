@@ -386,6 +386,20 @@ class FreefallController(
             }
     }
 
+    fun startBrowserSignIn(launchBrowser: (String) -> Boolean) {
+        signInJob?.cancel()
+        signInJob = scope.launch { signInHelper.runBrowserSignIn(launchBrowser) }
+    }
+
+    fun submitSignInCallback(input: String) {
+        scope.launch {
+            if (signInHelper.submitCallbackInput(input)) {
+                signInJob?.cancel()
+                signInJob = null
+            }
+        }
+    }
+
     fun startSignIn() {
         if (signInJob?.isActive == true) return
         signInJob = scope.launch { signInHelper.run() }
